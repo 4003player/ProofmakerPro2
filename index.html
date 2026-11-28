@@ -1,5 +1,6 @@
 <!DOCTYPE html>
 <!-- Copyright Scott Jehlik, DBA Mad Artist Graphics -->
+<!-- ProofmakerPro3.3: Pro3.2 + one Zund swatch (the file's die color) in place of the full cut-color catalog slug -->
 <html lang="en">
 <head>
 <meta charset="UTF-8">
@@ -16,6 +17,1193 @@
 
 <!-- UTIF.js for TIFF decoding (Chrome/Edge don't support TIFF natively) -->
 <script src="https://cdn.jsdelivr.net/npm/utif@3.1.0/UTIF.js"></script>
+<!-- v3: pdf-lib + SpotSep for in-browser white-plate separation -->
+<script src="https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
+<script>
+/* ===================================================================
+   SpotSep v1 — in-browser spot colour separation
+   (Mad Artist Graphics · shared by Smart Imposer v11 and ProofmakerPro3.2 / 3.3)
+   Everything runs locally with pdf-lib; no file leaves the computer.
+   Modes:
+     'print' : remove everything painted in the target spots (white / die)
+               -> the clean print art, like the Spot Separator's print PDF
+     'white' : keep ONLY the target-spot paint, re-coloured as a grayscale
+               plate (black = 100% white ink, paper = no ink). Unmarked CMYK
+               objects that knock out (overprint off) punch the plate, the
+               same way a real separation does.
+     'only'  : keep only the target-spot paint in its original colour
+               (vector die line / spot-only PDF)
+   Spot names are matched case-insensitively and ignore spaces/_/-.
+   =================================================================== */
+(function (root) {
+  'use strict';
+  var KNOWN_CUT = ['dieline','cutcontour','thrucut','thru-cut','diecut','kisscut','kiss-cut','v-cut','score',
+                   'crease','route','engrave','drill','punch','perf'];
+  // Same rule as the Spot Separator: names containing OPW or WHITE are the white plate.
+  function classifySpot(name) {
+    var n = String(name || '').toLowerCase();
+    if (n.indexOf('opw') >= 0 || n.indexOf('white') >= 0) return 'White';
+    var c = n.replace(/[\s_]/g, '');
+    for (var i = 0; i < KNOWN_CUT.length; i++) if (c.indexOf(KNOWN_CUT[i]) >= 0) return 'Cut';
+    return 'Spot';
+  }
+  function isWhiteName(name) { return classifySpot(name) === 'White'; }
+  function norm(s) { return String(s || '').toLowerCase().replace(/[\s_\-]/g, ''); }
+
+  /* ---------- byte <-> latin1 string ---------- */
+  function bytesToStr(b) {
+    var out = [], CH = 0x8000;
+    for (var i = 0; i < b.length; i += CH) out.push(String.fromCharCode.apply(null, b.subarray(i, i + CH)));
+    return out.join('');
+  }
+  function strToBytes(s) {
+    var b = new Uint8Array(s.length);
+    for (var i = 0; i < s.length; i++) b[i] = s.charCodeAt(i) & 255;
+    return b;
+  }
+
+  /* ---------- content stream lexer ---------- */
+  function isWs(c) { return c === 32 || c === 10 || c === 13 || c === 9 || c === 12 || c === 0; }
+  function isDelim(c) { return c === 40 || c === 41 || c === 60 || c === 62 || c === 91 || c === 93 || c === 123 || c === 125 || c === 47 || c === 37; }
+  function decodeName(raw) { return raw.replace(/#([0-9a-fA-F]{2})/g, function (m, h) { return String.fromCharCode(parseInt(h, 16)); }); }
+
+  function Lexer(s) { this.s = s; this.i = 0; this.n = s.length; }
+  Lexer.prototype.skipWs = function () {
+    var s = this.s;
+    while (this.i < this.n) {
+      var c = s.charCodeAt(this.i);
+      if (isWs(c)) { this.i++; continue; }
+      if (c === 37) { while (this.i < this.n && s.charCodeAt(this.i) !== 10 && s.charCodeAt(this.i) !== 13) this.i++; continue; }
+      break;
+    }
+  };
+  // returns {t:type, v:value} ; types: num, name, str, arr, dict, kw, end(']' or '>>')
+  Lexer.prototype.next = function () {
+    this.skipWs();
+    if (this.i >= this.n) return null;
+    var s = this.s, c = s.charCodeAt(this.i), st = this.i;
+    if (c === 40) { // ( literal string )
+      var depth = 0;
+      while (this.i < this.n) {
+        var d = s.charCodeAt(this.i);
+        if (d === 92) { this.i += 2; continue; }
+        if (d === 40) depth++;
+        else if (d === 41) { depth--; if (depth === 0) { this.i++; break; } }
+        this.i++;
+      }
+      return { t: 'str', v: s.slice(st, this.i) };
+    }
+    if (c === 60) {
+      if (s.charCodeAt(this.i + 1) === 60) { // << dict >>
+        this.i += 2; var obj = {}, key = null;
+        for (;;) {
+          var tk = this.next();
+          if (!tk || tk.t === 'enddict') break;
+          if (key === null) { if (tk.t === 'name') key = tk.v; }
+          else { obj[key] = tk; key = null; }
+        }
+        return { t: 'dict', v: obj };
+      }
+      var e = s.indexOf('>', this.i); if (e < 0) e = this.n - 1;
+      this.i = e + 1; return { t: 'str', v: s.slice(st, this.i) };
+    }
+    if (c === 62 && s.charCodeAt(this.i + 1) === 62) { this.i += 2; return { t: 'enddict' }; }
+    if (c === 91) { // [ array ]
+      this.i++; var arr = [];
+      for (;;) { var t2 = this.next(); if (!t2 || t2.t === 'endarr') break; arr.push(t2); }
+      return { t: 'arr', v: arr };
+    }
+    if (c === 93) { this.i++; return { t: 'endarr' }; }
+    if (c === 47) { // /Name
+      this.i++;
+      while (this.i < this.n) { var cc = s.charCodeAt(this.i); if (isWs(cc) || isDelim(cc)) break; this.i++; }
+      return { t: 'name', v: decodeName(s.slice(st + 1, this.i)) };
+    }
+    if (c === 123 || c === 125 || c === 41 || c === 62) { this.i++; return { t: 'kw', v: s[st] }; }
+    while (this.i < this.n) { var c2 = s.charCodeAt(this.i); if (isWs(c2) || isDelim(c2)) break; this.i++; }
+    var w = s.slice(st, this.i);
+    if (/^[+\-]?(\d+\.?\d*|\.\d+)$/.test(w)) return { t: 'num', v: parseFloat(w) };
+    if (w === 'true' || w === 'false') return { t: 'bool', v: w === 'true' };
+    if (w === 'null') return { t: 'null', v: null };
+    return { t: 'kw', v: w };
+  };
+  // Split a whole content stream into operations {op, args, start, end}
+  function parseOps(s) {
+    var lx = new Lexer(s), ops = [], args = [], opStart = -1;
+    for (;;) {
+      lx.skipWs();
+      if (lx.i >= lx.n) break;
+      if (opStart < 0) opStart = lx.i;
+      var tk = lx.next();
+      if (!tk) break;
+      if (tk.t !== 'kw') { args.push(tk); continue; }
+      if (tk.v === 'BI') { // inline image: BI <dict pairs> ID <data> EI
+        var dict = {}, key = null;
+        for (;;) {
+          var t2 = lx.next();
+          if (!t2) break;
+          if (t2.t === 'kw' && t2.v === 'ID') break;
+          if (key === null) { if (t2.t === 'name') key = t2.v; } else { dict[key] = t2; key = null; }
+        }
+        var dStart = lx.i + 1, re = /[\s\0]EI(?=[\s\0]|$)/g; re.lastIndex = dStart;
+        var m = re.exec(s), end = m ? m.index + m[0].length : lx.n;
+        lx.i = end;
+        ops.push({ op: 'BI', args: [], dict: dict, start: opStart, end: end });
+        args = []; opStart = -1; continue;
+      }
+      ops.push({ op: tk.v, args: args, start: opStart, end: lx.i });
+      args = []; opStart = -1;
+    }
+    return ops;
+  }
+
+  /* ---------- pdf-lib helpers ---------- */
+  function makeCtx(PDFLib, doc, mode, targets) {
+    var tset = {};
+    targets.forEach(function (t) { tset[norm(t)] = true; });
+    return {
+      L: PDFLib, doc: doc, C: doc.context, mode: mode, tset: tset,
+      csCache: new Map(), formDone: new Map(), formSeq: 0,
+      stats: { targetPaint: 0, removed: 0, kept: 0, knockout: 0, mixedDeviceN: 0, forms: 0, images: 0, text: 0, shadings: 0, perPage: [] },
+      usedTarget: false
+    };
+  }
+  function lookup(ctx, v) { return (v instanceof ctx.L.PDFRef) ? ctx.C.lookup(v) : v; }
+  function dget(ctx, dict, key) {
+    if (!dict) return undefined;
+    var d = dict instanceof ctx.L.PDFStream ? dict.dict : dict;
+    if (!(d instanceof ctx.L.PDFDict)) return undefined;
+    return lookup(ctx, d.get(ctx.L.PDFName.of(key)));
+  }
+  function nameStr(ctx, v) { return (v instanceof ctx.L.PDFName) ? v.decodeText() : null; }
+  function numVal(ctx, v) { v = lookup(ctx, v); return (v instanceof ctx.L.PDFNumber) ? v.asNumber() : null; }
+  function boolVal(ctx, v) { v = lookup(ctx, v); if (v instanceof ctx.L.PDFBool) return v.asBoolean(); return null; }
+  function isTargetName(ctx, n) { return !!ctx.tset[norm(n)]; }
+
+  function decodeStream(ctx, st) {
+    var L = ctx.L;
+    if (st instanceof L.PDFRawStream) {
+      if (!st.dict.get(L.PDFName.of('Filter'))) return st.contents;
+      return L.decodePDFRawStream(st).decode();
+    }
+    if (st.getUnencodedContents) return st.getUnencodedContents();
+    if (st.getContents) return st.getContents();
+    return new Uint8Array(0);
+  }
+  function newFlateStreamLike(ctx, oldStream, text) {
+    var L = ctx.L;
+    var ns = ctx.C.flateStream(strToBytes(text));
+    if (oldStream && oldStream.dict) {
+      oldStream.dict.entries().forEach(function (kv) {
+        var k = kv[0].asString();
+        if (k === '/Filter' || k === '/DecodeParms' || k === '/Length' || k === '/DL') return;
+        ns.dict.set(kv[0], kv[1]);
+      });
+    }
+    return ns;
+  }
+
+  /* ---------- colour space classification ---------- */
+  // -> {n, target: true|false|'mixed', pattern: bool, names: []}
+  function csInfoObj(ctx, cs, resources, depth) {
+    var L = ctx.L; depth = depth || 0;
+    var ref = cs instanceof L.PDFRef ? cs : null;
+    if (ref && ctx.csCache.has(ref.toString())) return ctx.csCache.get(ref.toString());
+    var o = lookup(ctx, cs), info = { n: 1, target: false, pattern: false, names: [] };
+    if (o instanceof L.PDFName) {
+      var nm = o.decodeText();
+      info = csInfoName(ctx, nm, resources, depth);
+    } else if (o instanceof L.PDFArray && o.size() > 0 && depth < 6) {
+      var fam = nameStr(ctx, lookup(ctx, o.get(0)));
+      if (fam === 'Separation') {
+        var sn = nameStr(ctx, lookup(ctx, o.get(1))) || '';
+        info = { n: 1, target: sn !== 'None' && sn !== 'All' && isTargetName(ctx, sn), pattern: false, names: [sn] };
+      } else if (fam === 'DeviceN') {
+        var arr = lookup(ctx, o.get(1)), names = [];
+        if (arr instanceof L.PDFArray) for (var i = 0; i < arr.size(); i++) names.push(nameStr(ctx, lookup(ctx, arr.get(i))) || '');
+        var real = names.filter(function (x) { return x !== 'None'; });
+        var hit = real.filter(function (x) { return isTargetName(ctx, x); }).length;
+        info = { n: names.length, target: hit === 0 ? false : (hit === real.length ? true : 'mixed'), pattern: false, names: names };
+      } else if (fam === 'Indexed' || fam === 'I') {
+        var base = csInfoObj(ctx, o.get(1), resources, depth + 1);
+        info = { n: 1, target: base.target, pattern: false, names: base.names };
+      } else if (fam === 'Pattern') {
+        var b2 = o.size() > 1 ? csInfoObj(ctx, o.get(1), resources, depth + 1) : null;
+        info = { n: b2 ? b2.n + 1 : 1, target: b2 ? b2.target : false, pattern: true, uncolored: !!b2, names: b2 ? b2.names : [] };
+      } else if (fam === 'ICCBased') {
+        var st = lookup(ctx, o.get(1)); var N = st ? numVal(ctx, dget(ctx, st, 'N')) : 3;
+        info = { n: N || 3, target: false, pattern: false, names: [] };
+      } else if (fam === 'CalRGB' || fam === 'Lab') info = { n: 3, target: false, pattern: false, names: [] };
+      else if (fam === 'CalGray') info = { n: 1, target: false, pattern: false, names: [] };
+      else if (fam === 'DeviceCMYK') info = { n: 4, target: false, pattern: false, names: [] };
+      else if (fam === 'DeviceRGB') info = { n: 3, target: false, pattern: false, names: [] };
+    }
+    if (ref) ctx.csCache.set(ref.toString(), info);
+    return info;
+  }
+  function csInfoName(ctx, nm, resources, depth) {
+    switch (nm) {
+      case 'DeviceGray': case 'G': case 'CalGray': return { n: 1, target: false, pattern: false, names: [] };
+      case 'DeviceRGB': case 'RGB': return { n: 3, target: false, pattern: false, names: [] };
+      case 'DeviceCMYK': case 'CMYK': return { n: 4, target: false, pattern: false, names: [] };
+      case 'Pattern': return { n: 1, target: false, pattern: true, names: [] };
+    }
+    var csd = dget(ctx, resources, 'ColorSpace');
+    if (csd instanceof ctx.L.PDFDict) {
+      var v = csd.get(ctx.L.PDFName.of(nm));
+      if (v) return csInfoObj(ctx, v, resources, (depth || 0) + 1);
+    }
+    return { n: 1, target: false, pattern: false, names: [] };
+  }
+  function csInfoToken(ctx, tk, resources) { // inline image CS token
+    if (!tk) return { n: 1, target: false, names: [] };
+    if (tk.t === 'name') return csInfoName(ctx, tk.v, resources, 0);
+    if (tk.t === 'arr' && tk.v.length && tk.v[0].t === 'name') {
+      var f = tk.v[0].v;
+      if ((f === 'I' || f === 'Indexed') && tk.v[1]) return csInfoToken(ctx, tk.v[1], resources);
+      if (f === 'Separation' && tk.v[1] && tk.v[1].t === 'name') return { n: 1, target: isTargetName(ctx, tk.v[1].v), names: [tk.v[1].v] };
+    }
+    return { n: 1, target: false, names: [] };
+  }
+  function shadingTarget(ctx, sh, resources) {
+    var csObj = sh ? (sh instanceof ctx.L.PDFStream ? sh.dict.get(ctx.L.PDFName.of('ColorSpace')) : (sh instanceof ctx.L.PDFDict ? sh.get(ctx.L.PDFName.of('ColorSpace')) : null)) : null;
+    if (!csObj) return false;
+    return csInfoObj(ctx, csObj, resources).target;
+  }
+  function patternTarget(ctx, name, resources, csi) {
+    if (csi && csi.uncolored) return csi.target; // uncoloured tiling pattern uses the base space colour
+    var pd = dget(ctx, resources, 'Pattern');
+    var p = pd ? lookup(ctx, pd.get(ctx.L.PDFName.of(name))) : null;
+    if (!p) return false;
+    var pt = numVal(ctx, dget(ctx, p, 'PatternType'));
+    if (pt === 2) return shadingTarget(ctx, dget(ctx, p, 'Shading'), resources);
+    return false;
+  }
+
+  /* ---------- the interpreter ---------- */
+  var PATH_OPS = { m: 1, l: 1, c: 1, v: 1, y: 1, h: 1, re: 1 };
+  var PAINT = { // [usesFill, usesStroke, evenOdd, close]
+    f: [1, 0, 0, 0], F: [1, 0, 0, 0], 'f*': [1, 0, 1, 0], S: [0, 1, 0, 0], s: [0, 1, 0, 1],
+    B: [1, 1, 0, 0], 'B*': [1, 1, 1, 0], b: [1, 1, 0, 1], 'b*': [1, 1, 1, 1], n: [0, 0, 0, 0]
+  };
+  function paintOp(fill, stroke, eo, close) {
+    if (fill && stroke) return close ? (eo ? 'b*' : 'b') : (eo ? 'B*' : 'B');
+    if (fill) return eo ? 'f*' : 'f';
+    if (stroke) return close ? 's' : 'S';
+    return 'n';
+  }
+  function initState() {
+    return { fillT: false, strokeT: false, fillMixed: false, strokeMixed: false, fillN: 1, strokeN: 1,
+             fillPat: false, strokePat: false, fillCsi: null, strokeCsi: null,
+             opF: false, opS: false, tr: 0, fillRaw: '', strokeRaw: '' };
+  }
+  function cloneState(s) { var o = {}; for (var k in s) o[k] = s[k]; return o; }
+  function stateKey(s) { return [s.fillT, s.strokeT, s.opF, s.opS, s.tr, s.fillRaw, s.strokeRaw].join('|'); }
+
+  // Process one content stream (string). Returns {text, changed}
+  function processContent(ctx, text, resources, st0, usedX) {
+    var L = ctx.L, mode = ctx.mode;
+    var ops = parseOps(text), edits = [];
+    var st = cloneState(st0), stack = [];
+    var pathStart = -1, clipRanges = [];
+    function rep(op, txt) { edits.push({ s: op.start, e: op.end, t: txt }); }
+    function ins(pos, txt) { edits.push({ s: pos, e: pos, t: txt }); }
+    var KO_FILL = '/DeviceGray cs 1 sc ', KO_STROKE = '/DeviceGray CS 1 SC ';
+    function argNums(op) { return op.args.filter(function (a) { return a.t === 'num'; }).map(function (a) { return a.v; }); }
+
+    for (var oi = 0; oi < ops.length; oi++) {
+      var op = ops[oi], o = op.op;
+      if (PATH_OPS[o]) { if (pathStart < 0) pathStart = op.start; continue; }
+      if (o === 'W' || o === 'W*') { if (pathStart < 0) pathStart = op.start; clipRanges.push([op.start, op.end]); continue; }
+      if (PAINT[o]) {
+        var pf = PAINT[o], usesF = !!pf[0], usesS = !!pf[1];
+        var tF = usesF && st.fillT === true, tS = usesS && st.strokeT === true;
+        if (usesF && st.fillMixed) ctx.stats.mixedDeviceN++;
+        if (usesS && st.strokeMixed) ctx.stats.mixedDeviceN++;
+        if (tF || tS) { ctx.stats.targetPaint++; ctx.usedTarget = true; }
+        var keepF, keepS, koF = false, koS = false;
+        if (mode === 'print') { keepF = usesF && !tF; keepS = usesS && !tS; }
+        else { keepF = tF; keepS = tS; if (mode === 'white') { koF = usesF && !tF && !st.opF; koS = usesS && !tS && !st.opS; } }
+        var nop = paintOp(keepF, keepS, pf[2], pf[3]);
+        if (koF || koS) {
+          var ps = pathStart >= 0 ? pathStart : op.start, ptxt = '', cur = ps;
+          clipRanges.forEach(function (r) { ptxt += text.slice(cur, r[0]); cur = r[1]; });
+          ptxt += text.slice(cur, op.start);
+          ins(ps, 'q ' + (koF ? KO_FILL : '') + (koS ? KO_STROKE : '') + ptxt + ' ' + paintOp(koF, koS, pf[2], pf[3]) + ' Q\n');
+          ctx.stats.knockout++;
+        }
+        if (nop !== o) { rep(op, nop); if (o !== 'n') ctx.stats.removed++; }
+        else if (o !== 'n') ctx.stats.kept++;
+        pathStart = -1; clipRanges = [];
+        continue;
+      }
+      pathStart = -1; clipRanges = [];
+      switch (o) {
+        case 'q': stack.push(cloneState(st)); break;
+        case 'Q': if (stack.length) st = stack.pop(); break;
+        case 'g': case 'rg': case 'k':
+          st.fillT = false; st.fillMixed = false; st.fillN = o === 'g' ? 1 : (o === 'rg' ? 3 : 4); st.fillPat = false;
+          st.fillRaw = text.slice(op.start, op.end); break;
+        case 'G': case 'RG': case 'K':
+          st.strokeT = false; st.strokeMixed = false; st.strokeN = o === 'G' ? 1 : (o === 'RG' ? 3 : 4); st.strokePat = false;
+          st.strokeRaw = text.slice(op.start, op.end); break;
+        case 'cs': case 'CS': {
+          var nmTok = op.args[op.args.length - 1], fill = o === 'cs';
+          var csi = nmTok && nmTok.t === 'name' ? csInfoName(ctx, nmTok.v, resources, 0) : { n: 1, target: false };
+          var isT = csi.target === true && !csi.pattern;
+          if (fill) { st.fillT = isT; st.fillMixed = csi.target === 'mixed'; st.fillN = csi.n; st.fillPat = !!csi.pattern; st.fillCsi = csi; st.fillRaw = text.slice(op.start, op.end); }
+          else { st.strokeT = isT; st.strokeMixed = csi.target === 'mixed'; st.strokeN = csi.n; st.strokePat = !!csi.pattern; st.strokeCsi = csi; st.strokeRaw = text.slice(op.start, op.end); }
+          if (isT) ctx.usedTarget = true;
+          if (mode === 'print' && isT) rep(op, fill ? '/DeviceGray cs' : '/DeviceGray CS');
+          break;
+        }
+        case 'sc': case 'scn': case 'SC': case 'SCN': {
+          var isFill = o === 'sc' || o === 'scn';
+          var pat = isFill ? st.fillPat : st.strokePat;
+          var last = op.args[op.args.length - 1];
+          if (pat && last && last.t === 'name') {
+            var pt = patternTarget(ctx, last.v, resources, isFill ? st.fillCsi : st.strokeCsi) === true;
+            if (isFill) st.fillT = pt; else st.strokeT = pt;
+            if (pt) ctx.usedTarget = true;
+            if (mode === 'print' && pt) rep(op, '');
+          } else if (mode === 'print' && (isFill ? st.fillT : st.strokeT)) {
+            rep(op, isFill ? '0 sc' : '0 SC');
+          }
+          if (isFill) st.fillRaw += ' ' + text.slice(op.start, op.end); else st.strokeRaw += ' ' + text.slice(op.start, op.end);
+          break;
+        }
+        case 'gs': {
+          var gn = op.args[0] && op.args[0].t === 'name' ? op.args[0].v : null;
+          var egd = dget(ctx, resources, 'ExtGState');
+          var eg = gn && egd ? lookup(ctx, egd.get(L.PDFName.of(gn))) : null;
+          if (eg) {
+            var OP = boolVal(ctx, dget(ctx, eg, 'OP')), op2 = boolVal(ctx, dget(ctx, eg, 'op'));
+            if (OP !== null) { st.opS = OP; if (op2 === null) st.opF = OP; }
+            if (op2 !== null) st.opF = op2;
+          }
+          break;
+        }
+        case 'Tr': { var tv = argNums(op); if (tv.length) st.tr = tv[0]; break; }
+        case 'Tj': case 'TJ': case "'": case '"': {
+          var tr = st.tr;
+          var uF = tr === 0 || tr === 2 || tr === 4 || tr === 6, uS = tr === 1 || tr === 2 || tr === 5 || tr === 6, clip = tr >= 4;
+          var tF2 = uF && st.fillT === true, tS2 = uS && st.strokeT === true;
+          if (tF2 || tS2) { ctx.stats.targetPaint++; ctx.stats.text++; ctx.usedTarget = true; }
+          var kF, kS, kkF = false, kkS = false;
+          if (mode === 'print') { kF = uF && !tF2; kS = uS && !tS2; }
+          else { kF = tF2; kS = tS2; if (mode === 'white') { kkF = uF && !tF2 && !st.opF; kkS = uS && !tS2 && !st.opS; } }
+          var showF = kF || kkF, showS = kS || kkS;
+          var ntr = showF && showS ? (clip ? 6 : 2) : showF ? (clip ? 4 : 0) : showS ? (clip ? 5 : 1) : (clip ? 7 : 3);
+          if (tr === 7 || tr === 3) break;
+          var pre = '', post = '';
+          if (ntr !== tr) { pre += ntr + ' Tr '; post += ' ' + tr + ' Tr'; }
+          if (kkF) { pre += '1 g '; post += ' ' + (st.fillRaw || '0 g'); ctx.stats.knockout++; }
+          if (kkS) { pre += '1 G '; post += ' ' + (st.strokeRaw || '0 G'); ctx.stats.knockout++; }
+          if (pre || post) { rep(op, pre + text.slice(op.start, op.end) + post); if (!showF && !showS) ctx.stats.removed++; }
+          break;
+        }
+        case 'sh': {
+          var sn2 = op.args[0] && op.args[0].t === 'name' ? op.args[0].v : null;
+          var shd = dget(ctx, resources, 'Shading'), sh = sn2 && shd ? lookup(ctx, shd.get(L.PDFName.of(sn2))) : null;
+          var shT = shadingTarget(ctx, sh, resources) === true;
+          if (shT) { ctx.stats.targetPaint++; ctx.stats.shadings++; ctx.usedTarget = true; }
+          if (mode === 'print' ? shT : !shT) { rep(op, ''); ctx.stats.removed++; }
+          break;
+        }
+        case 'BI': {
+          var im = op.dict.IM || op.dict.ImageMask, isMask = im && im.t === 'bool' && im.v;
+          var biT = isMask ? st.fillT === true : csInfoToken(ctx, op.dict.CS || op.dict.ColorSpace, resources).target === true;
+          if (biT) { ctx.stats.targetPaint++; ctx.stats.images++; ctx.usedTarget = true; }
+          if (mode === 'print') { if (biT) { rep(op, ''); ctx.stats.removed++; } }
+          else if (!biT) {
+            var ko = mode === 'white' && !st.opF;
+            rep(op, ko ? (isMask ? 'q 1 g ' + text.slice(op.start, op.end) + ' Q' : 'q 1 g 0 0 1 1 re f Q') : '');
+            if (ko) ctx.stats.knockout++; else ctx.stats.removed++;
+          }
+          break;
+        }
+        case 'Do': {
+          var xn = op.args[0] && op.args[0].t === 'name' ? op.args[0].v : null;
+          if (!xn) break;
+          var xd = dget(ctx, resources, 'XObject');
+          var xref = xd ? xd.get(L.PDFName.of(xn)) : null, xo = lookup(ctx, xref);
+          if (!(xo instanceof L.PDFStream)) break;
+          var sub = nameStr(ctx, dget(ctx, xo, 'Subtype'));
+          if (sub === 'Image') {
+            var mask = boolVal(ctx, dget(ctx, xo, 'ImageMask')) === true;
+            var imT = mask ? st.fillT === true : csInfoObj(ctx, xo.dict.get(L.PDFName.of('ColorSpace')), resources).target === true;
+            if (imT) { ctx.stats.targetPaint++; ctx.stats.images++; ctx.usedTarget = true; }
+            var keep = mode === 'print' ? !imT : imT;
+            if (keep) { use(usedX, xd, xn); break; }
+            var smK = mode === 'white' && !st.opF ? softKnockName(ctx, xo, xd) : null;
+            if (smK) { rep(op, 'q 1 g /' + smK + ' Do Q'); use(usedX, xd, smK); ctx.stats.knockout++; ctx.stats.softKnockout = (ctx.stats.softKnockout || 0) + 1; break; }
+            if (mode === 'white' && !st.opF && !dget(ctx, xo, 'SMask') && !dget(ctx, xo, 'Mask')) {
+              if (mask) { rep(op, 'q 1 g ' + text.slice(op.start, op.end) + ' Q'); use(usedX, xd, xn); }
+              else rep(op, 'q 1 g 0 0 1 1 re f Q');
+              ctx.stats.knockout++;
+            } else { rep(op, ''); ctx.stats.removed++; }
+          } else if (sub === 'Form') {
+            var newName = processForm(ctx, xref, xo, resources, st, xd, xn, usedX);
+            if (newName && newName !== xn) rep(op, '/' + newName + ' Do');
+            use(usedX, xd, newName || xn);
+          } else { use(usedX, xd, xn); }
+          break;
+        }
+      }
+    }
+    if (!edits.length) return { text: text, changed: false };
+    edits.sort(function (a, b) { return a.s - b.s || (a.e - a.s) - (b.e - b.s); });
+    var out = [], pos = 0;
+    edits.forEach(function (e) { if (e.s < pos) return; out.push(text.slice(pos, e.s), e.t); pos = e.e; });
+    out.push(text.slice(pos));
+    return { text: out.join(''), changed: true };
+  }
+  // v10: a soft-masked (or stencil-masked) non-target image still punches the
+  // white plate in proportion to its own transparency.  Build a plain white
+  // image the size of its mask that reuses the same mask, and draw that.
+  function softKnockName(ctx, xo, xd) {
+    var L = ctx.L, C = ctx.C;
+    if (!xd) return null;
+    var mref = xo.dict.get(L.PDFName.of('SMask')), mobj = lookup(ctx, mref), key = 'SMask';
+    if (!(mobj instanceof L.PDFStream)) { mref = xo.dict.get(L.PDFName.of('Mask')); mobj = lookup(ctx, mref); key = 'Mask'; }
+    if (!(mobj instanceof L.PDFStream)) return null;
+    var w = numVal(ctx, dget(ctx, mobj, 'Width')), h = numVal(ctx, dget(ctx, mobj, 'Height'));
+    if (!w || !h || w * h > 64e6) return null;
+    if (!ctx.softKO) ctx.softKO = new Map();
+    var id = (mref instanceof L.PDFRef ? mref.toString() : 'd' + (ctx.formSeq++));
+    var ref = ctx.softKO.get(id);
+    if (!ref) {
+      var raw = new Uint8Array(w * h); raw.fill(255);
+      var dict = { Type: 'XObject', Subtype: 'Image', Width: w, Height: h, ColorSpace: 'DeviceGray', BitsPerComponent: 8 };
+      var st = C.flateStream(raw, dict);
+      st.dict.set(L.PDFName.of(key), mref);
+      ref = C.register(st); ctx.softKO.set(id, ref);
+    }
+    var nm = null;
+    xd.entries().forEach(function (e) { if (!nm && e[1] instanceof L.PDFRef && e[1].toString() === ref.toString()) nm = e[0].decodeText(); });
+    if (!nm) { var i = 0; do { nm = 'SSko' + (i++); } while (xd.get(L.PDFName.of(nm))); xd.set(L.PDFName.of(nm), ref); }
+    return nm;
+  }
+  function use(usedX, dict, name) {
+    if (!dict) return;
+    var s = usedX.get(dict); if (!s) { s = new Set(); usedX.set(dict, s); }
+    s.add(name);
+  }
+
+  // Forms are processed per inherited state; a form drawn under two different
+  // states gets a private copy so each use keeps its own result.
+  function processForm(ctx, xref, xo, parentRes, st, xd, xn, usedX) {
+    var L = ctx.L;
+    var key = stateKey(st), id = xref instanceof L.PDFRef ? xref.toString() : null;
+    if (!id) return xn;
+    var rec = ctx.formDone.get(id);
+    if (rec && rec.key === key) return xn;
+    if (rec && rec.variants[key]) return rec.variants[key];
+    ctx.stats.forms++;
+    var res = dget(ctx, xo, 'Resources') || parentRes;
+    var text;
+    try { text = bytesToStr(decodeStream(ctx, rec ? rec.orig : xo)); } catch (e) { return xn; }
+    var r = processContent(ctx, text, res, st, usedX);
+    if (!rec) {
+      rec = { key: key, orig: xo, variants: {}, text: r.text };
+      ctx.formDone.set(id, rec);
+      if (r.changed) ctx.C.assign(xref, newFlateStreamLike(ctx, xo, r.text));
+      return xn;
+    }
+    // second, different state: same result -> reuse, otherwise make a copy
+    if (r.text === rec.text) { rec.variants[key] = xn; return xn; }
+    var copy = newFlateStreamLike(ctx, rec.orig, r.text);
+    var cref = ctx.C.register(copy);
+    var nn = xn + '_ss' + (++ctx.formSeq);
+    xd.set(L.PDFName.of(nn), cref);
+    rec.variants[key] = nn;
+    return nn;
+  }
+
+  function inheritedResources(ctx, node) {
+    var n = node, guard = 0;
+    while (n && guard++ < 50) {
+      var r = lookup(ctx, n.get(ctx.L.PDFName.of('Resources')));
+      if (r instanceof ctx.L.PDFDict) return r;
+      n = lookup(ctx, n.get(ctx.L.PDFName.of('Parent')));
+    }
+    return ctx.C.obj({});
+  }
+
+  // White mode: turn every target colour space into a gray plate space
+  // (tint 1 -> black, tint 0 -> white) so any renderer shows the plate.
+  function grayPlateSpaces(ctx) {
+    var L = ctx.L, C = ctx.C;
+    var fnSep = C.register(C.obj({ FunctionType: 2, Domain: [0, 1], C0: [1], C1: [0], N: 1 }));
+    function fnN(n) {
+      var ps = '{ ' + new Array(n).join('add ') + 'dup 1 gt { pop 1 } if 1 exch sub }';
+      var dom = []; for (var i = 0; i < n; i++) dom.push(0, 1);
+      var s = C.stream(ps, { FunctionType: 4, Domain: dom, Range: [0, 1] });
+      return C.register(s);
+    }
+    var replacement = function (arr) {
+      if (!(arr instanceof L.PDFArray) || arr.size() < 2) return null;
+      var fam = nameStr(ctx, lookup(ctx, arr.get(0)));
+      if (fam === 'Separation') {
+        var sn = nameStr(ctx, lookup(ctx, arr.get(1)));
+        if (sn && isTargetName(ctx, sn)) return C.obj([L.PDFName.of('Separation'), L.PDFName.of(sn), L.PDFName.of('DeviceGray'), fnSep]);
+      } else if (fam === 'DeviceN') {
+        var na = lookup(ctx, arr.get(1));
+        if (!(na instanceof L.PDFArray)) return null;
+        var all = true, n = na.size();
+        for (var i = 0; i < n; i++) { var x = nameStr(ctx, lookup(ctx, na.get(i))); if (x !== 'None' && !isTargetName(ctx, x)) all = false; }
+        if (all && n > 0) return C.obj([L.PDFName.of('DeviceN'), na, L.PDFName.of('DeviceGray'), fnN(n)]);
+      }
+      return null;
+    }
+    // other spots in the plate file become 'None' (never paint), so a RIP sees no extra plate;
+    // their tint transform is 'always paper white' in case a renderer paints them anyway
+    var fnNone1 = C.register(C.obj({ FunctionType: 2, Domain: [0, 1], C0: [1], C1: [1], N: 1 }));
+    function fnNoneN(n) {
+      var dom = []; for (var i = 0; i < n; i++) dom.push(0, 1);
+      return C.register(C.stream('{ ' + new Array(n + 1).join('pop ') + '1 }', { FunctionType: 4, Domain: dom, Range: [0, 1] }));
+    }
+    function noneSpace(arr) {
+      if (!(arr instanceof L.PDFArray) || arr.size() < 2) return null;
+      var fam = nameStr(ctx, lookup(ctx, arr.get(0)));
+      if (fam === 'Separation') {
+        var sn = nameStr(ctx, lookup(ctx, arr.get(1)));
+        if (sn && sn !== 'None' && !isTargetName(ctx, sn)) return C.obj([L.PDFName.of('Separation'), L.PDFName.of('None'), L.PDFName.of('DeviceGray'), fnNone1]);
+      } else if (fam === 'DeviceN') {
+        var na = lookup(ctx, arr.get(1));
+        if (!(na instanceof L.PDFArray)) return null;
+        var any = false, n = na.size(), nn = [];
+        for (var i = 0; i < n; i++) { var x = nameStr(ctx, lookup(ctx, na.get(i))); if (x !== 'None' && isTargetName(ctx, x)) any = true; nn.push(L.PDFName.of('None')); }
+        if (!any && n > 0) return C.obj([L.PDFName.of('DeviceN'), C.obj(nn), L.PDFName.of('DeviceGray'), fnNoneN(n)]);
+      }
+      return null;
+    }
+    var replacement0 = replacement;
+    replacement = function (arr) { return replacement0(arr) || (ctx.mode === 'white' ? noneSpace(arr) : null); };
+    var seen = new Set();
+    function walk(o, depth) {
+      if (!o || depth > 12) return;
+      if (o instanceof L.PDFStream) o = o.dict;
+      if (o instanceof L.PDFDict) {
+        if (seen.has(o)) return; seen.add(o);
+        o.entries().forEach(function (kv) {
+          var v = kv[1];
+          if (v instanceof L.PDFArray) { var r = replacement(v); if (r) { o.set(kv[0], r); return; } }
+          if (v instanceof L.PDFDict || v instanceof L.PDFArray) walk(v, depth + 1);
+        });
+      } else if (o instanceof L.PDFArray) {
+        if (seen.has(o)) return; seen.add(o);
+        for (var i = 0; i < o.size(); i++) {
+          var v = o.get(i);
+          if (v instanceof L.PDFArray) { var r = replacement(v); if (r) { o.set(i, r); continue; } }
+          if (v instanceof L.PDFDict || v instanceof L.PDFArray) walk(v, depth + 1);
+        }
+      }
+    }
+    C.enumerateIndirectObjects().forEach(function (pair) {
+      var ref = pair[0], obj = pair[1];
+      if (obj instanceof L.PDFArray) { var r = replacement(obj); if (r) { C.assign(ref, r); return; } }
+      walk(obj, 0);
+    });
+  }
+
+  // Print mode: drop resource entries that only paint the target spots so the
+  // RIP does not see the spot plate at all.
+  function pruneTargetResources(ctx, resDicts) {
+    var L = ctx.L;
+    resDicts.forEach(function (res) {
+      var csd = dget(ctx, res, 'ColorSpace');
+      if (csd instanceof L.PDFDict) csd.keys().forEach(function (k) { var i = csInfoObj(ctx, csd.get(k), res); if (i.target === true && !i.pattern) csd.delete(k); });
+      var pd = dget(ctx, res, 'Pattern');
+      if (pd instanceof L.PDFDict) pd.keys().forEach(function (k) { if (patternTarget(ctx, k.decodeText(), res, null) === true) pd.delete(k); });
+      var sd = dget(ctx, res, 'Shading');
+      if (sd instanceof L.PDFDict) sd.keys().forEach(function (k) { if (shadingTarget(ctx, lookup(ctx, sd.get(k)), res) === true) sd.delete(k); });
+    });
+  }
+
+  /* ---------- public: scan ---------- */
+  // Returns [{pageIndex, spots:[{name, type}]}] — names of all Separation /
+  // DeviceN colorants reachable from each page (incl. forms, images, patterns).
+  async function scan(PDFLib, bytes) {
+    var doc = await PDFLib.PDFDocument.load(bytes, { ignoreEncryption: true, updateMetadata: false });
+    var ctx = makeCtx(PDFLib, doc, 'scan', []), L = PDFLib, out = [];
+    doc.getPages().forEach(function (pg, pi) {
+      var names = new Map(), seen = new Set();
+      function addCs(o, d) {
+        o = lookup(ctx, o); if (!o || d > 8) return;
+        if (o instanceof L.PDFArray && o.size() > 1) {
+          var fam = nameStr(ctx, lookup(ctx, o.get(0)));
+          if (fam === 'Separation') { var n = nameStr(ctx, lookup(ctx, o.get(1))); if (n && n !== 'None' && n !== 'All') names.set(n, classifySpot(n)); }
+          else if (fam === 'DeviceN') { var a = lookup(ctx, o.get(1)); if (a instanceof L.PDFArray) for (var i = 0; i < a.size(); i++) { var m = nameStr(ctx, lookup(ctx, a.get(i))); if (m && !/^(None|Cyan|Magenta|Yellow|Black)$/.test(m)) names.set(m, classifySpot(m)); } }
+          else if (fam === 'Indexed' || fam === 'Pattern') addCs(o.get(1), d + 1);
+        }
+      }
+      function walkRes(res, d) {
+        res = lookup(ctx, res);
+        if (!(res instanceof L.PDFDict) || seen.has(res) || d > 8) return; seen.add(res);
+        var csd = dget(ctx, res, 'ColorSpace'); if (csd instanceof L.PDFDict) csd.values().forEach(function (v) { addCs(v, 0); });
+        var xd = dget(ctx, res, 'XObject');
+        if (xd instanceof L.PDFDict) xd.values().forEach(function (v) {
+          var x = lookup(ctx, v); if (!(x instanceof L.PDFStream)) return;
+          addCs(x.dict.get(L.PDFName.of('ColorSpace')), 0);
+          var r = dget(ctx, x, 'Resources'); if (r) walkRes(r, d + 1);
+        });
+        var sd = dget(ctx, res, 'Shading'); if (sd instanceof L.PDFDict) sd.values().forEach(function (v) { var s = lookup(ctx, v); if (s) addCs(dget(ctx, s, 'ColorSpace'), 0); });
+        var pd = dget(ctx, res, 'Pattern');
+        if (pd instanceof L.PDFDict) pd.values().forEach(function (v) {
+          var p = lookup(ctx, v); if (!p) return;
+          var s = dget(ctx, p, 'Shading'); if (s) addCs(dget(ctx, s, 'ColorSpace'), 0);
+          var r = dget(ctx, p, 'Resources'); if (r) walkRes(r, d + 1);
+        });
+      }
+      walkRes(inheritedResources(ctx, pg.node), 0);
+      var spots = []; names.forEach(function (t, n) { spots.push({ name: n, type: t }); });
+      out.push({ pageIndex: pi, spots: spots });
+    });
+    return out;
+  }
+
+  /* ---------- public: separate ---------- */
+  // opts: {mode:'print'|'white'|'only', targets:[spot names]}
+  // returns {bytes, stats, pagesWithTarget:[bool]}
+  async function separate(PDFLib, bytes, opts) {
+    var L = PDFLib, mode = opts.mode, targets = opts.targets || [];
+    var doc = await L.PDFDocument.load(bytes, { ignoreEncryption: true, updateMetadata: false });
+    var ctx = makeCtx(L, doc, mode, targets), C = doc.context;
+    var usedX = new Map(), resDicts = new Set(), pagesWithTarget = [];
+    var pages = doc.getPages();
+    for (var pi = 0; pi < pages.length; pi++) {
+      var node = pages[pi].node;
+      var res = inheritedResources(ctx, node);
+      resDicts.add(res);
+      var cRaw = node.get(L.PDFName.of('Contents')), cObj = lookup(ctx, cRaw), streams = [];
+      if (cObj instanceof L.PDFArray) { for (var i = 0; i < cObj.size(); i++) { var s = lookup(ctx, cObj.get(i)); if (s instanceof L.PDFStream) streams.push(s); } }
+      else if (cObj instanceof L.PDFStream) streams.push(cObj);
+      var text = streams.map(function (s) { return bytesToStr(decodeStream(ctx, s)); }).join('\n');
+      ctx.usedTarget = false;
+      var r = processContent(ctx, text, res, initState(), usedX);
+      pagesWithTarget.push(ctx.usedTarget);
+      if (r.changed) {
+        var ns = C.flateStream(strToBytes(r.text));
+        node.set(L.PDFName.of('Contents'), C.register(ns));
+      }
+      if (mode !== 'print') node.delete(L.PDFName.of('Annots'));
+    }
+    // XObjects that are no longer drawn are unhooked so they are not copied
+    usedX.forEach(function () {});
+    var allX = new Set();
+    function collectX(res, d) {
+      res = lookup(ctx, res); if (!(res instanceof L.PDFDict) || d > 8) return;
+      resDicts.add(res);
+      var xd = dget(ctx, res, 'XObject'); if (!(xd instanceof L.PDFDict) || allX.has(xd)) return; allX.add(xd);
+      xd.values().forEach(function (v) { var x = lookup(ctx, v); if (x instanceof L.PDFStream) { var r2 = dget(ctx, x, 'Resources'); if (r2) collectX(r2, d + 1); } });
+    }
+    resDicts.forEach(function (r) { collectX(r, 0); });
+    allX.forEach(function (xd) {
+      var used = usedX.get(xd) || new Set();
+      xd.keys().forEach(function (k) { if (!used.has(k.decodeText())) xd.delete(k); });
+    });
+    if (mode === 'print') pruneTargetResources(ctx, resDicts);
+    if (mode === 'white') grayPlateSpaces(ctx);
+    // copy into a fresh file: only what is still referenced is written
+    var out = await L.PDFDocument.create({ updateMetadata: false });
+    var copied = await out.copyPages(doc, doc.getPageIndices());
+    copied.forEach(function (p) { out.addPage(p); });
+    var ob = await out.save({ useObjectStreams: false });
+    ctx.stats.perPage = pagesWithTarget;
+    return { bytes: ob, stats: ctx.stats, pagesWithTarget: pagesWithTarget };
+  }
+
+  /* ---------- public: grayscale TIFF encoder (8-bit, PackBits) ---------- */
+  function packBitsRow(src, off, len, out) {
+    var i = 0;
+    while (i < len) {
+      var run = 1;
+      while (i + run < len && run < 128 && src[off + i + run] === src[off + i]) run++;
+      if (run >= 2) { out.push(257 - run, src[off + i]); i += run; continue; }
+      var st = i; i++;
+      while (i < len && i - st < 128) {
+        if (i + 1 < len && src[off + i] === src[off + i + 1]) break;
+        i++;
+      }
+      out.push(i - st - 1);
+      for (var k = st; k < i; k++) out.push(src[off + k]);
+    }
+  }
+  // gray: Uint8Array w*h, 0 = black. Returns Uint8Array TIFF.
+  function encodeGrayTiff(gray, w, h, dpi, software) {
+    var rowsPerStrip = Math.max(1, Math.min(h, Math.floor(65536 / Math.max(1, w)) || 1));
+    var strips = [], nStrips = Math.ceil(h / rowsPerStrip);
+    for (var s = 0; s < nStrips; s++) {
+      var arr = [], y0 = s * rowsPerStrip, y1 = Math.min(h, y0 + rowsPerStrip);
+      for (var y = y0; y < y1; y++) packBitsRow(gray, y * w, w, arr);
+      strips.push(Uint8Array.from(arr));
+    }
+    var sw = (software || 'Mad Artist Graphics') + '\0';
+    var nTags = 13, ifdSize = 2 + nTags * 12 + 4;
+    var dataLen = strips.reduce(function (a, b) { return a + b.length; }, 0);
+    var hdr = 8, offIfd = hdr;
+    var offExtra = offIfd + ifdSize;
+    var offStripOffs = offExtra, offStripCnts = offStripOffs + 4 * nStrips;
+    var offXRes = offStripCnts + 4 * nStrips, offYRes = offXRes + 8, offSw = offYRes + 8;
+    var offData = offSw + sw.length + (sw.length & 1);
+    var total = offData + dataLen;
+    var buf = new ArrayBuffer(total), dv = new DataView(buf), u8 = new Uint8Array(buf);
+    u8[0] = 0x49; u8[1] = 0x49; dv.setUint16(2, 42, true); dv.setUint32(4, offIfd, true);
+    var p = offIfd; dv.setUint16(p, nTags, true); p += 2;
+    function tag(id, type, count, val) { dv.setUint16(p, id, true); dv.setUint16(p + 2, type, true); dv.setUint32(p + 4, count, true);
+      if (type === 3 && count === 1) dv.setUint16(p + 8, val, true); else dv.setUint32(p + 8, val, true); p += 12; }
+    tag(256, 4, 1, w); tag(257, 4, 1, h); tag(258, 3, 1, 8); tag(259, 3, 1, 32773); tag(262, 3, 1, 1);
+    tag(273, 4, nStrips, nStrips === 1 ? offData : offStripOffs);
+    tag(277, 3, 1, 1); tag(278, 4, 1, rowsPerStrip);
+    tag(279, 4, nStrips, nStrips === 1 ? strips[0].length : offStripCnts);
+    tag(282, 5, 1, offXRes); tag(283, 5, 1, offYRes); tag(296, 3, 1, 2);
+    tag(305, 2, sw.length, offSw);
+    dv.setUint32(p, 0, true);
+    var d = offData;
+    for (var i = 0; i < nStrips; i++) { dv.setUint32(offStripOffs + 4 * i, d, true); dv.setUint32(offStripCnts + 4 * i, strips[i].length, true); u8.set(strips[i], d); d += strips[i].length; }
+    dv.setUint32(offXRes, Math.round(dpi * 100), true); dv.setUint32(offXRes + 4, 100, true);
+    dv.setUint32(offYRes, Math.round(dpi * 100), true); dv.setUint32(offYRes + 4, 100, true);
+    for (var j = 0; j < sw.length; j++) u8[offSw + j] = sw.charCodeAt(j);
+    return u8;
+  }
+
+  /* ---------- public: render a PDF page to an 8-bit gray buffer (banded) ---------- */
+  // pdfjs: the pdf.js library object. Returns {gray, w, h}
+  async function renderPageGray(pdfjs, pdfBytes, pageIndex, dpi, opts) {
+    opts = opts || {};
+    var doc = await pdfjs.getDocument({ data: new Uint8Array(pdfBytes) }).promise;
+    try {
+      var page = await doc.getPage(pageIndex + 1);
+      var vp = page.getViewport({ scale: dpi / 72 });
+      var w = opts.width || Math.round(vp.width), h = opts.height || Math.round(vp.height);
+      var gray = new Uint8Array(w * h);
+      var band = Math.max(64, Math.min(h, Math.floor((opts.bandPixels || 16000000) / w)));
+      var canvas = document.createElement('canvas'); canvas.width = w;
+      for (var y0 = 0; y0 < h; y0 += band) {
+        var bh = Math.min(band, h - y0);
+        canvas.height = bh;
+        var cx = canvas.getContext('2d', { willReadFrequently: true });
+        cx.setTransform(1, 0, 0, 1, 0, 0);
+        cx.fillStyle = '#ffffff'; cx.fillRect(0, 0, w, bh);
+        await page.render({ canvasContext: cx, viewport: vp, transform: [1, 0, 0, 1, 0, -y0], background: 'rgb(255,255,255)', annotationMode: 0 }).promise;
+        var data = cx.getImageData(0, 0, w, bh).data, base = y0 * w;
+        for (var i = 0, j = 0; j < w * bh; i += 4, j++) gray[base + j] = (data[i] * 77 + data[i + 1] * 150 + data[i + 2] * 29 + 128) >> 8;
+        if (opts.onProgress) opts.onProgress(Math.min(1, (y0 + bh) / h));
+      }
+      return { gray: gray, w: w, h: h };
+    } finally { doc.destroy(); }
+  }
+
+  /* ---------- v10: printer's crop marks ----------
+     Finds Illustrator-style crop (trim) marks: short straight hairlines that sit
+     outside the trim on the trim lines, plus anything on a "Marks" layer.
+     - If the page has no TrimBox, the trim is worked out from the marks and
+       written into the page as a TrimBox (same idea as Proof Maker's
+       "find the trim from the crop marks", but read from the vectors).
+     - The marks themselves are removed so they never print into the bleed,
+       the gutter or onto a neighbouring piece. Nothing else is touched. */
+  function mulM(a, b) { return [a[0]*b[0]+a[1]*b[2], a[0]*b[1]+a[1]*b[3], a[2]*b[0]+a[3]*b[2], a[2]*b[1]+a[3]*b[3], a[4]*b[0]+a[5]*b[2]+b[4], a[4]*b[1]+a[5]*b[3]+b[5]]; }
+  function tpt(m, x, y) { return [m[0]*x + m[2]*y + m[4], m[1]*x + m[3]*y + m[5]]; }
+  function boxOf(ctx, node, key) {
+    var a = lookup(ctx, node.get(ctx.L.PDFName.of(key)));
+    if (!(a instanceof ctx.L.PDFArray) || a.size() < 4) return null;
+    var v = []; for (var i = 0; i < 4; i++) v.push(numVal(ctx, a.get(i)));
+    if (v.some(function (x) { return x === null; })) return null;
+    return { x1: Math.min(v[0], v[2]), y1: Math.min(v[1], v[3]), x2: Math.max(v[0], v[2]), y2: Math.max(v[1], v[3]) };
+  }
+  function marksLayerRefs(ctx) {
+    var L = ctx.L, out = new Set();
+    var ocp = dget(ctx, ctx.doc.catalog, 'OCProperties'), ocgs = ocp ? dget(ctx, ocp, 'OCGs') : null;
+    if (!(ocgs instanceof L.PDFArray)) return out;
+    for (var i = 0; i < ocgs.size(); i++) {
+      var r = ocgs.get(i), o = lookup(ctx, r), nm = o ? dget(ctx, o, 'Name') : null;
+      var s = nm && nm.decodeText ? nm.decodeText() : '';
+      if (/mark/i.test(s)) out.add(r.toString()); // same rule as the Spot Separator server (layer name contains "mark")
+    }
+    return out;
+  }
+  // Walk one page content stream; returns stroke-only straight-line paths and
+  // the paint/text ops that live on a Marks layer.
+  function markScan(ctx, text, resources, markRefs) {
+    var L = ctx.L, ops = parseOps(text), cands = [], layerOps = [];
+    var ctm = [1, 0, 0, 1, 0, 0], stack = [], path = [], cur = null, pathStart = -1, curve = false;
+    var mcStack = [], inMarks = 0, lw = 1, lwStack = [];
+    var props = dget(ctx, resources, 'Properties');
+    for (var i = 0; i < ops.length; i++) {
+      var op = ops[i], o = op.op, a = op.args.filter(function (t) { return t.t === 'num'; }).map(function (t) { return t.v; });
+      if (o === 'q') { stack.push(ctm.slice()); lwStack.push(lw); continue; }
+      if (o === 'Q') { if (stack.length) { ctm = stack.pop(); lw = lwStack.pop(); } continue; }
+      if (o === 'cm' && a.length === 6) { ctm = mulM(a, ctm); continue; }
+      if (o === 'w' && a.length) { lw = a[0]; continue; }
+      if (o === 'BDC' || o === 'BMC') {
+        var isM = false;
+        if (o === 'BDC' && op.args[0] && op.args[0].t === 'name' && op.args[0].v === 'OC' && op.args[1] && op.args[1].t === 'name' && props) {
+          var pr = props.get(L.PDFName.of(op.args[1].v));
+          if (pr && markRefs.has(pr.toString())) isM = true;
+        }
+        mcStack.push(isM); if (isM) inMarks++; continue;
+      }
+      if (o === 'EMC') { if (mcStack.length && mcStack.pop()) inMarks--; continue; }
+      if (PATH_OPS[o]) {
+        if (pathStart < 0) pathStart = op.start;
+        if (o === 'm' && a.length >= 2) { cur = [tpt(ctm, a[0], a[1])]; path.push(cur); }
+        else if (o === 'l' && a.length >= 2 && cur) cur.push(tpt(ctm, a[0], a[1]));
+        else curve = true; // c v y h re: not a plain crop mark
+        continue;
+      }
+      if (o === 'W' || o === 'W*') { if (pathStart < 0) pathStart = op.start; continue; }
+      if (PAINT[o]) {
+        if (inMarks > 0 && o !== 'n') layerOps.push({ start: op.start, end: op.end, rep: 'n' });
+        if (o === 'S' && !curve && path.length) {
+          var segs = [], ok = true;
+          path.forEach(function (sp) {
+            if (sp.length !== 2) { ok = false; return; }
+            segs.push({ x1: sp[0][0], y1: sp[0][1], x2: sp[1][0], y2: sp[1][1] });
+          });
+          var sc = Math.sqrt(Math.abs(ctm[0] * ctm[3] - ctm[1] * ctm[2])) || 1;
+          if (ok && segs.length) cands.push({ start: op.start, end: op.end, segs: segs, lw: lw * sc });
+        }
+        path = []; cur = null; pathStart = -1; curve = false; continue;
+      }
+      path = []; cur = null; pathStart = -1; curve = false;
+      if (inMarks > 0 && (o === 'Tj' || o === 'TJ' || o === "'" || o === '"' || o === 'sh' || o === 'Do' || o === 'BI'))
+        layerOps.push({ start: op.start, end: op.end, rep: (o === "'" ? 'T*' : '') });
+    }
+    return { cands: cands, layerOps: layerOps };
+  }
+  function segKind(s) {
+    var dx = Math.abs(s.x2 - s.x1), dy = Math.abs(s.y2 - s.y1), len = Math.max(dx, dy);
+    if (len < 3 || len > 150) return null;
+    if (dx < 0.3) return 'v'; if (dy < 0.3) return 'h'; return null;
+  }
+  // Work out the trim from crop-mark hairlines when the file has no TrimBox
+  function trimFromMarks(cands, mb) {
+    var V = [], H = [], W = mb.x2 - mb.x1, Hh = mb.y2 - mb.y1;
+    cands.forEach(function (c) { if (c.lw > 3) return; c.segs.forEach(function (s) { var k = segKind(s); if (k === 'v') V.push(s); else if (k === 'h') H.push(s); }); });
+    function near(v, list) { return list.some(function (x) { return Math.abs(x - v) < 0.75; }); }
+    // vertical marks: x with one mark near the top edge and one near the bottom edge
+    var vx = {}, hy = {};
+    V.forEach(function (s) { var x = (s.x1 + s.x2) / 2, lo = Math.min(s.y1, s.y2), hi = Math.max(s.y1, s.y2), k = Math.round(x * 4) / 4;
+      (vx[k] = vx[k] || { x: x, top: false, bot: false }); if (lo > mb.y1 + Hh * 0.75) vx[k].top = true; if (hi < mb.y1 + Hh * 0.25) vx[k].bot = true; });
+    H.forEach(function (s) { var y = (s.y1 + s.y2) / 2, lo = Math.min(s.x1, s.x2), hi = Math.max(s.x1, s.x2), k = Math.round(y * 4) / 4;
+      (hy[k] = hy[k] || { y: y, l: false, r: false }); if (hi < mb.x1 + W * 0.25) hy[k].l = true; if (lo > mb.x1 + W * 0.75) hy[k].r = true; });
+    var xs = Object.keys(vx).map(function (k) { return vx[k]; }).filter(function (o) { return o.top && o.bot; }).map(function (o) { return o.x; });
+    var ys = Object.keys(hy).map(function (k) { return hy[k]; }).filter(function (o) { return o.l && o.r; }).map(function (o) { return o.y; });
+    var left = xs.filter(function (x) { return x < mb.x1 + W / 2; }), right = xs.filter(function (x) { return x > mb.x1 + W / 2; });
+    var bot = ys.filter(function (y) { return y < mb.y1 + Hh / 2; }), top = ys.filter(function (y) { return y > mb.y1 + Hh / 2; });
+    if (!left.length || !right.length || !bot.length || !top.length) return null;
+    // innermost lines are the trim (outer ones, if any, are bleed marks)
+    var t = { x1: Math.max.apply(null, left), x2: Math.min.apply(null, right), y1: Math.max.apply(null, bot), y2: Math.min.apply(null, top) };
+    if (t.x2 - t.x1 < W * 0.5 || t.y2 - t.y1 < Hh * 0.5) return null;
+    // every vertical mark at a trim x must sit outside the trim (above/below)
+    var good = V.filter(function (s) { var x = (s.x1 + s.x2) / 2; return Math.abs(x - t.x1) < 0.75 || Math.abs(x - t.x2) < 0.75; })
+                .every(function (s) { return Math.min(s.y1, s.y2) >= t.y2 - 0.75 || Math.max(s.y1, s.y2) <= t.y1 + 0.75; });
+    return good ? t : null;
+  }
+  function isMarkSeg(s, t, b) {
+    var k = segKind(s); if (!k) return false;
+    var xs = [t.x1, t.x2], ys = [t.y1, t.y2];
+    if (b) { xs.push(b.x1, b.x2); ys.push(b.y1, b.y2); }
+    var tol = 0.75;
+    if (k === 'v') {
+      var x = (s.x1 + s.x2) / 2; if (!xs.some(function (v) { return Math.abs(v - x) < tol; })) return false;
+      var lo = Math.min(s.y1, s.y2), hi = Math.max(s.y1, s.y2);
+      return lo >= t.y2 - tol || hi <= t.y1 + tol;
+    }
+    var y = (s.y1 + s.y2) / 2; if (!ys.some(function (v) { return Math.abs(v - y) < tol; })) return false;
+    var lo2 = Math.min(s.x1, s.x2), hi2 = Math.max(s.x1, s.x2);
+    return lo2 >= t.x2 - tol || hi2 <= t.x1 + tol;
+  }
+  // opts: {strip:true, setTrim:true}. Returns {bytes|null (null = unchanged), pages:[{trim, fromMarks, removed, layerRemoved}]}
+  async function cropMarks(PDFLib, bytes, opts) {
+    opts = opts || {};
+    var L = PDFLib, doc = await L.PDFDocument.load(bytes, { ignoreEncryption: true, updateMetadata: false });
+    var ctx = makeCtx(L, doc, 'scan', []), C = doc.context, info = [], changed = false;
+    var markRefs = marksLayerRefs(ctx);
+    doc.getPages().forEach(function (page, pi) {
+      var node = page.node, res = inheritedResources(ctx, node);
+      var mb = boxOf(ctx, node, 'MediaBox') || { x1: 0, y1: 0, x2: page.getWidth(), y2: page.getHeight() };
+      var tb = boxOf(ctx, node, 'TrimBox'), bb = boxOf(ctx, node, 'BleedBox');
+      var hasTrim = tb && (Math.abs(tb.x1 - mb.x1) > 0.5 || Math.abs(tb.y1 - mb.y1) > 0.5 || Math.abs(tb.x2 - mb.x2) > 0.5 || Math.abs(tb.y2 - mb.y2) > 0.5);
+      var cRaw = node.get(L.PDFName.of('Contents')), cObj = lookup(ctx, cRaw), streams = [];
+      if (cObj instanceof L.PDFArray) { for (var i = 0; i < cObj.size(); i++) { var s = lookup(ctx, cObj.get(i)); if (s instanceof L.PDFStream) streams.push(s); } }
+      else if (cObj instanceof L.PDFStream) streams.push(cObj);
+      var text = streams.map(function (s) { return bytesToStr(decodeStream(ctx, s)); }).join('\n');
+      var sc = markScan(ctx, text, res, markRefs);
+      var rec = { page: pi, trim: null, fromMarks: false, removed: 0, layerRemoved: sc.layerOps.length };
+      var t = hasTrim ? tb : trimFromMarks(sc.cands, mb);
+      if (t && !hasTrim) { rec.fromMarks = true; }
+      rec.trim = t ? [t.x1, t.y1, t.x2, t.y2] : null;
+      var edits = sc.layerOps.slice();
+      if (t && opts.strip !== false) {
+        sc.cands.forEach(function (c) {
+          if (c.lw > 3) return;
+          if (c.segs.every(function (s) { return isMarkSeg(s, t, bb); })) { edits.push({ start: c.start, end: c.end, rep: 'n' }); rec.removed++; }
+        });
+      }
+      if (opts.strip === false) edits = [];
+      if (edits.length) {
+        edits.sort(function (a, b) { return a.start - b.start; });
+        var out = [], pos = 0;
+        edits.forEach(function (e) { if (e.start < pos) return; out.push(text.slice(pos, e.start), e.rep); pos = e.end; });
+        out.push(text.slice(pos));
+        node.set(L.PDFName.of('Contents'), C.register(C.flateStream(strToBytes(out.join('')))));
+        changed = true;
+      }
+      if (rec.fromMarks && opts.setTrim !== false) {
+        node.set(L.PDFName.of('TrimBox'), C.obj([t.x1, t.y1, t.x2, t.y2]));
+        changed = true;
+      }
+      info.push(rec);
+    });
+    var found = info.some(function (r) { return r.removed || r.layerRemoved || r.fromMarks; });
+    if (!changed) return { bytes: null, pages: info, found: found };
+    var ob = await doc.save({ useObjectStreams: false });
+    return { bytes: ob, pages: info, found: found };
+  }
+
+  /* ---------- v12 engine: printer's marks stripper (Imposer v11 / Proof Maker 3.2) ----------
+     Port of the Spot Separator's "Strip marks & bleeds layer" option, extended to the marks
+     InDesign, Quark, Illustrator, Acrobat, CorelDRAW and Affinity put around the page:
+       1. anything on a layer (optional content group) whose name contains "mark"
+          (Illustrator "Marks & Bleeds", Acrobat "Printer's Marks", "Crop Marks" ...)
+       2. anything painted in Registration (Separation /All, or 100/100/100/100 CMYK)
+          that lies completely outside the trim  -> crop, bleed and registration marks, page info
+       3. anything that lies completely outside the bleed box -> colour bars, tint ramps, slug text
+       4. crop-mark hairlines on the trim lines outside the trim (any colour, v10 rule)
+       5. /PrinterMark annotations
+     Art that reaches into the bleed is never touched: an object is only removed when its whole
+     outline is outside the trim (registration) or outside the bleed box (everything else).
+     Afterwards the page is re-boxed so the trim sits dead centre with an even bleed on all four
+     sides (capped at the file's bleed box). The imposer places art by the trim, so a front and a
+     back register trim-to-trim no matter how big or lopsided the original slug/marks area was. */
+  function bbIntersects(b, r, tol) { return b[2] > r.x1 + tol && b[0] < r.x2 - tol && b[3] > r.y1 + tol && b[1] < r.y2 - tol; }
+  function stripScan(ctx, text, resources, markRefs) {
+    var L = ctx.L, ops = parseOps(text), items = [];
+    var gs = { ctm: [1, 0, 0, 1, 0, 0], lw: 1, fReg: false, sReg: false, tr: 0, fs: 12, tl: 0, tz: 100 };
+    var stack = [], tm = [1, 0, 0, 1, 0, 0], tlm = [1, 0, 0, 1, 0, 0];
+    var pts = [], segs = [], cur = null, straight = true, hasRe = false, mc = [], inMarks = 0;
+    var props = dget(ctx, resources, 'Properties'), csd = dget(ctx, resources, 'ColorSpace'), xd = dget(ctx, resources, 'XObject');
+    function isRegCS(nm) {
+      if (nm === 'DeviceCMYK' || nm === 'DeviceRGB' || nm === 'DeviceGray' || nm === 'Pattern') return false;
+      var o = csd ? lookup(ctx, csd.get(L.PDFName.of(nm))) : null;
+      if (o instanceof L.PDFArray && nameStr(ctx, lookup(ctx, o.get(0))) === 'Separation') return nameStr(ctx, lookup(ctx, o.get(1))) === 'All';
+      return false;
+    }
+    function nums(op) { return op.args.filter(function (t) { return t.t === 'num'; }).map(function (t) { return t.v; }); }
+    function bbox(list, pad) {
+      if (!list.length) return null;
+      var b = [Infinity, Infinity, -Infinity, -Infinity];
+      list.forEach(function (p) { if (p[0] < b[0]) b[0] = p[0]; if (p[1] < b[1]) b[1] = p[1]; if (p[0] > b[2]) b[2] = p[0]; if (p[1] > b[3]) b[3] = p[1]; });
+      pad = pad || 0; return [b[0] - pad, b[1] - pad, b[2] + pad, b[3] + pad];
+    }
+    function unitBox(m) { return bbox([tpt(m, 0, 0), tpt(m, 1, 0), tpt(m, 0, 1), tpt(m, 1, 1)]); }
+    function strLen(t) {
+      if (!t) return 0;
+      if (t.t === 'arr') return t.v.reduce(function (a, x) { return a + strLen(x); }, 0);
+      if (t.t !== 'str') return 0;
+      var v = t.v; if (v[0] === '<') return Math.ceil(v.replace(/[^0-9a-fA-F]/g, '').length / 2);
+      return Math.max(0, v.length - 2 - (v.match(/\\/g) || []).length);
+    }
+    function reset() { pts = []; segs = []; cur = null; straight = true; hasRe = false; }
+    for (var i = 0; i < ops.length; i++) {
+      var op = ops[i], o = op.op, a;
+      switch (o) {
+        case 'q': stack.push({ ctm: gs.ctm.slice(), lw: gs.lw, fReg: gs.fReg, sReg: gs.sReg, tr: gs.tr, fs: gs.fs, tl: gs.tl, tz: gs.tz }); continue;
+        case 'Q': if (stack.length) gs = stack.pop(); continue;
+        case 'cm': a = nums(op); if (a.length === 6) gs.ctm = mulM(a, gs.ctm); continue;
+        case 'w': a = nums(op); if (a.length) gs.lw = a[0]; continue;
+        case 'BDC': case 'BMC': {
+          var isM = false;
+          if (o === 'BDC' && op.args[0] && op.args[0].t === 'name' && op.args[0].v === 'OC' && op.args[1] && op.args[1].t === 'name' && props) {
+            var pr = props.get(L.PDFName.of(op.args[1].v)); if (pr && markRefs.has(pr.toString())) isM = true;
+          }
+          mc.push(isM); if (isM) inMarks++; continue;
+        }
+        case 'EMC': if (mc.length && mc.pop()) inMarks--; continue;
+        case 'cs': case 'CS': { var nt = op.args[op.args.length - 1]; var r = nt && nt.t === 'name' && isRegCS(nt.v); if (o === 'cs') gs.fReg = r; else gs.sReg = r; continue; }
+        case 'g': case 'rg': gs.fReg = false; continue;
+        case 'G': case 'RG': gs.sReg = false; continue;
+        case 'k': case 'K': { a = nums(op); var r4 = a.length === 4 && a.every(function (x) { return x > 0.99; }); if (o === 'k') gs.fReg = r4; else gs.sReg = r4; continue; }
+        case 'Tr': a = nums(op); if (a.length) gs.tr = a[0]; continue;
+        case 'Tf': a = nums(op); if (a.length) gs.fs = a[a.length - 1]; continue;
+        case 'TL': a = nums(op); if (a.length) gs.tl = a[0]; continue;
+        case 'Tz': a = nums(op); if (a.length) gs.tz = a[0]; continue;
+        case 'BT': tm = [1, 0, 0, 1, 0, 0]; tlm = tm.slice(); continue;
+        case 'Tm': a = nums(op); if (a.length === 6) { tm = a.slice(); tlm = a.slice(); } continue;
+        case 'Td': case 'TD': a = nums(op); if (a.length >= 2) { if (o === 'TD') gs.tl = -a[1]; tlm = mulM([1, 0, 0, 1, a[0], a[1]], tlm); tm = tlm.slice(); } continue;
+        case 'T*': tlm = mulM([1, 0, 0, 1, 0, -gs.tl], tlm); tm = tlm.slice(); continue;
+        case 'Tj': case 'TJ': case "'": case '"': {
+          if (o !== 'Tj' && o !== 'TJ') { tlm = mulM([1, 0, 0, 1, 0, -gs.tl], tlm); tm = tlm.slice(); }
+          var n = strLen(op.args[op.args.length - 1]), fs = Math.abs(gs.fs) || 12;
+          var w = Math.max(fs, n * fs * (gs.tz / 100)); // generous width: never under-estimate
+          var m = mulM(tm, gs.ctm);
+          var tb = bbox([tpt(m, 0, -0.3 * fs), tpt(m, w, -0.3 * fs), tpt(m, 0, 1.1 * fs), tpt(m, w, 1.1 * fs)]);
+          tm = mulM([1, 0, 0, 1, w, 0], tm);
+          if (gs.tr === 3 || gs.tr === 7) continue;
+          items.push({ start: op.start, end: op.end, kind: 'text', bb: tb, reg: gs.fReg || gs.sReg, layer: inMarks > 0, tr: gs.tr, op: o });
+          continue;
+        }
+        case 'Do': {
+          var xn = op.args[0] && op.args[0].t === 'name' ? op.args[0].v : null, xo = xn && xd ? lookup(ctx, xd.get(L.PDFName.of(xn))) : null;
+          if (!(xo instanceof L.PDFStream)) continue;
+          var sub = nameStr(ctx, dget(ctx, xo, 'Subtype'));
+          if (sub === 'Image') { items.push({ start: op.start, end: op.end, kind: 'image', bb: unitBox(gs.ctm), reg: false, layer: inMarks > 0 }); continue; }
+          if (sub === 'Form') {
+            var ocr = xo.dict.get(L.PDFName.of('OC')), fl = inMarks > 0 || (ocr && markRefs.has(ocr.toString()));
+            var bba = dget(ctx, xo, 'BBox'), mx = dget(ctx, xo, 'Matrix'), fm = [1, 0, 0, 1, 0, 0], fb = null;
+            if (mx instanceof L.PDFArray && mx.size() === 6) { var mm = []; for (var k = 0; k < 6; k++) mm.push(numVal(ctx, mx.get(k)) || 0); fm = mm; }
+            if (bba instanceof L.PDFArray && bba.size() === 4) {
+              var bv = []; for (var k2 = 0; k2 < 4; k2++) bv.push(numVal(ctx, bba.get(k2)) || 0);
+              var M2 = mulM(fm, gs.ctm); fb = bbox([tpt(M2, bv[0], bv[1]), tpt(M2, bv[2], bv[1]), tpt(M2, bv[0], bv[3]), tpt(M2, bv[2], bv[3])]);
+            }
+            items.push({ start: op.start, end: op.end, kind: 'form', bb: fb, reg: false, layer: fl });
+          }
+          continue;
+        }
+        case 'BI': items.push({ start: op.start, end: op.end, kind: 'image', bb: unitBox(gs.ctm), reg: gs.fReg, layer: inMarks > 0 }); continue;
+        case 'sh': if (inMarks > 0) items.push({ start: op.start, end: op.end, kind: 'sh', bb: null, reg: false, layer: true }); continue;
+      }
+      if (PATH_OPS[o]) {
+        a = nums(op);
+        if (o === 'm' && a.length >= 2) { cur = [tpt(gs.ctm, a[0], a[1])]; segs.push(cur); pts.push(cur[0]); }
+        else if (o === 'l' && a.length >= 2) { var p = tpt(gs.ctm, a[0], a[1]); if (cur) cur.push(p); pts.push(p); }
+        else if ((o === 'c' || o === 'v' || o === 'y') && a.length >= 4) { straight = false; for (var j = 0; j + 1 < a.length; j += 2) pts.push(tpt(gs.ctm, a[j], a[j + 1])); }
+        else if (o === 're' && a.length === 4) { hasRe = true; straight = false; pts.push(tpt(gs.ctm, a[0], a[1]), tpt(gs.ctm, a[0] + a[2], a[1]), tpt(gs.ctm, a[0], a[1] + a[3]), tpt(gs.ctm, a[0] + a[2], a[1] + a[3])); }
+        else if (o === 'h') { /* closes, still straight */ }
+        continue;
+      }
+      if (o === 'W' || o === 'W*') continue;
+      if (PAINT[o]) {
+        if (o !== 'n' && pts.length) {
+          var pf = PAINT[o], sc = Math.sqrt(Math.abs(gs.ctm[0] * gs.ctm[3] - gs.ctm[1] * gs.ctm[2])) || 1;
+          var lwd = gs.lw * sc, segList = [];
+          var ok = straight && segs.every(function (s) { return s.length === 2; });
+          if (ok) segs.forEach(function (s) { segList.push({ x1: s[0][0], y1: s[0][1], x2: s[1][0], y2: s[1][1] }); });
+          items.push({ start: op.start, end: op.end, kind: 'path', bb: bbox(pts, pf[1] ? lwd / 2 : 0), reg: (pf[0] && gs.fReg) || (pf[1] && gs.sReg) || (pf[0] && pf[1] ? false : false),
+                       fill: !!pf[0], stroke: !!pf[1], straight: straight, lines: ok ? segList : null, rect: hasRe, lw: lwd, layer: inMarks > 0 });
+        }
+        reset(); continue;
+      }
+    }
+    return items;
+  }
+  var MARK_LABEL = { layer: 'marks layer', crops: 'crops', reg: 'reg', info: 'page info', bars: 'color bar', slug: 'slug', annots: 'printer marks' };
+  // opts: {strip:true (remove marks), normalize:true (centre trim, even bleed)}
+  // returns {bytes|null, pages:[{trim, fromMarks, counts, removed, normalized, bleedIn}], found, summary}
+  async function stripMarks(PDFLib, bytes, opts) {
+    opts = opts || {};
+    var strip = opts.strip !== false, norm = opts.normalize !== false;
+    var L = PDFLib, doc = await L.PDFDocument.load(bytes, { ignoreEncryption: true, updateMetadata: false });
+    var ctx = makeCtx(L, doc, 'scan', []), C = doc.context, info = [], changed = false;
+    var markRefs = marksLayerRefs(ctx), tol = 0.5;
+    doc.getPages().forEach(function (page, pi) {
+      var node = page.node, res = inheritedResources(ctx, node);
+      var mb = boxOf(ctx, node, 'MediaBox') || { x1: 0, y1: 0, x2: page.getWidth(), y2: page.getHeight() };
+      var cb = boxOf(ctx, node, 'CropBox'); if (cb) mb = { x1: Math.max(mb.x1, cb.x1), y1: Math.max(mb.y1, cb.y1), x2: Math.min(mb.x2, cb.x2), y2: Math.min(mb.y2, cb.y2) };
+      var tb = boxOf(ctx, node, 'TrimBox'), bb = boxOf(ctx, node, 'BleedBox');
+      var hasTrim = tb && (Math.abs(tb.x1 - mb.x1) > tol || Math.abs(tb.y1 - mb.y1) > tol || Math.abs(tb.x2 - mb.x2) > tol || Math.abs(tb.y2 - mb.y2) > tol);
+      var cRaw = node.get(L.PDFName.of('Contents')), cObj = lookup(ctx, cRaw), streams = [];
+      if (cObj instanceof L.PDFArray) { for (var i = 0; i < cObj.size(); i++) { var s = lookup(ctx, cObj.get(i)); if (s instanceof L.PDFStream) streams.push(s); } }
+      else if (cObj instanceof L.PDFStream) streams.push(cObj);
+      var text = streams.map(function (s) { return bytesToStr(decodeStream(ctx, s)); }).join('\n');
+      var items = stripScan(ctx, text, res, markRefs);
+      var cands = items.filter(function (it) { return it.kind === 'path' && it.stroke && !it.fill && it.lines; })
+                       .map(function (it) { return { segs: it.lines, lw: it.lw }; });
+      var t = hasTrim ? tb : trimFromMarks(cands, mb);
+      var rec = { page: pi, trim: t ? [t.x1, t.y1, t.x2, t.y2] : null, fromMarks: !!(t && !hasTrim), counts: {}, removed: 0, normalized: false };
+      // bleed box is only trusted when it really adds bleed around the trim
+      var B = (t && bb && bb.x1 <= t.x1 + tol && bb.y1 <= t.y1 + tol && bb.x2 >= t.x2 - tol && bb.y2 >= t.y2 - tol &&
+               Math.min(t.x1 - bb.x1, t.y1 - bb.y1, bb.x2 - t.x2, bb.y2 - t.y2) > tol) ? bb : null;
+      var edits = [];
+      function kill(it, cat) {
+        var rep = 'n';
+        if (it.kind === 'text') rep = '3 Tr ' + text.slice(it.start, it.end) + ' ' + it.tr + ' Tr';
+        else if (it.kind !== 'path') rep = '';
+        edits.push({ start: it.start, end: it.end, rep: rep });
+        rec.counts[cat] = (rec.counts[cat] || 0) + 1; rec.removed++;
+      }
+      if (strip) items.forEach(function (it) {
+        if (it.layer) return kill(it, 'layer');
+        if (!t || !it.bb) return;
+        var outTrim = !bbIntersects(it.bb, t, tol), outBleed = B ? !bbIntersects(it.bb, B, tol) : false;
+        if (it.reg && outTrim) return kill(it, it.kind === 'text' ? 'info' : (it.kind === 'path' && it.lines ? 'crops' : 'reg'));
+        if (outBleed) {
+          if (it.kind === 'text') return kill(it, 'info');
+          if (it.kind === 'path' && it.lines && it.stroke && !it.fill) return kill(it, 'crops');
+          if (it.kind === 'path' && it.fill && it.rect) return kill(it, 'bars');
+          if (it.kind === 'image') return kill(it, 'bars');
+          if (it.kind === 'path' && !it.straight && it.stroke) return kill(it, 'reg');
+          return kill(it, 'slug');
+        }
+        if (it.kind === 'path' && it.lines && it.stroke && !it.fill && it.lw <= 3 && it.lines.every(function (sg) { return isMarkSeg(sg, t, B); })) return kill(it, 'crops');
+      });
+      if (edits.length) {
+        edits.sort(function (a, b) { return a.start - b.start; });
+        var out = [], pos = 0;
+        edits.forEach(function (e) { if (e.start < pos) return; out.push(text.slice(pos, e.start), e.rep); pos = e.end; });
+        out.push(text.slice(pos));
+        node.set(L.PDFName.of('Contents'), C.register(C.flateStream(strToBytes(out.join('')))));
+        changed = true;
+      }
+      if (strip) { // printer-mark annotations
+        var an = lookup(ctx, node.get(L.PDFName.of('Annots')));
+        if (an instanceof L.PDFArray) {
+          var keep = [];
+          for (var ai = 0; ai < an.size(); ai++) { var ao = lookup(ctx, an.get(ai)); if (ao && nameStr(ctx, dget(ctx, ao, 'Subtype')) === 'PrinterMark') { rec.counts.annots = (rec.counts.annots || 0) + 1; rec.removed++; } else keep.push(an.get(ai)); }
+          if (keep.length !== an.size()) { if (keep.length) node.set(L.PDFName.of('Annots'), C.obj(keep)); else node.delete(L.PDFName.of('Annots')); changed = true; }
+        }
+      }
+      if (rec.fromMarks) { node.set(L.PDFName.of('TrimBox'), C.obj([t.x1, t.y1, t.x2, t.y2])); changed = true; }
+      // re-box: trim dead centre, the same bleed on every side
+      if (norm && t) {
+        var m = Math.max(0, Math.min(t.x1 - mb.x1, t.y1 - mb.y1, mb.x2 - t.x2, mb.y2 - t.y2));
+        if (strip && B) m = Math.min(m, t.x1 - B.x1, t.y1 - B.y1, B.x2 - t.x2, B.y2 - t.y2);
+        var nb = [t.x1 - m, t.y1 - m, t.x2 + m, t.y2 + m];
+        var cur = [mb.x1, mb.y1, mb.x2, mb.y2];
+        if (nb.some(function (v, k) { return Math.abs(v - cur[k]) > tol; })) {
+          node.set(L.PDFName.of('MediaBox'), C.obj(nb)); node.set(L.PDFName.of('CropBox'), C.obj(nb));
+          node.set(L.PDFName.of('BleedBox'), C.obj(nb));
+          if (node.get(L.PDFName.of('ArtBox'))) node.delete(L.PDFName.of('ArtBox'));
+          rec.normalized = true; changed = true;
+        }
+        rec.bleedIn = m / 72;
+      }
+      // move the page origin to 0,0: pdf-lib's embedPage ignores a MediaBox that does not
+      // start at 0,0 (Acrobat-marked and re-boxed pages), which would shift the art.
+      if (norm) {
+        var fmb = boxOf(ctx, node, 'MediaBox');
+        if (fmb && (Math.abs(fmb.x1) > 0.01 || Math.abs(fmb.y1) > 0.01)) {
+          var ox = fmb.x1, oy = fmb.y1;
+          ['MediaBox', 'CropBox', 'TrimBox', 'BleedBox', 'ArtBox'].forEach(function (k) {
+            var bx = boxOf(ctx, node, k); if (bx) node.set(L.PDFName.of(k), C.obj([bx.x1 - ox, bx.y1 - oy, bx.x2 - ox, bx.y2 - oy]));
+          });
+          var pre = C.register(C.flateStream(strToBytes('1 0 0 1 ' + (-ox) + ' ' + (-oy) + ' cm %v11 rebase\n')));
+          var cc = node.get(L.PDFName.of('Contents')), co = lookup(ctx, cc), arr = [pre];
+          if (co instanceof L.PDFArray) { for (var ci = 0; ci < co.size(); ci++) arr.push(co.get(ci)); } else if (cc) arr.push(cc);
+          node.set(L.PDFName.of('Contents'), C.obj(arr));
+          if (rec.trim) rec.trim = [rec.trim[0] - ox, rec.trim[1] - oy, rec.trim[2] - ox, rec.trim[3] - oy];
+          rec.rebased = [ox, oy]; changed = true;
+        }
+      }
+      info.push(rec);
+    });
+    var tot = {}; info.forEach(function (r) { for (var k in r.counts) tot[k] = (tot[k] || 0) + r.counts[k]; });
+    var summary = Object.keys(MARK_LABEL).filter(function (k) { return tot[k]; }).map(function (k) { return MARK_LABEL[k]; }).join(', ');
+    var found = info.some(function (r) { return r.removed || r.fromMarks; });
+    if (!changed) return { bytes: null, pages: info, found: found, summary: summary, totals: tot };
+    var ob = await doc.save({ useObjectStreams: false });
+    return { bytes: ob, pages: info, found: found, summary: summary, totals: tot };
+  }
+
+  var api = { version: '1.2', classifySpot: classifySpot, isWhiteName: isWhiteName, scan: scan, separate: separate,
+              encodeGrayTiff: encodeGrayTiff, renderPageGray: renderPageGray, parseOps: parseOps, cropMarks: cropMarks, stripMarks: stripMarks, _norm: norm };
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+  root.SpotSep = api;
+})(typeof window !== 'undefined' ? window : globalThis);
+
+</script>
 
 <style>
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
@@ -587,6 +1775,19 @@ header p { color: #86868b; font-size: 14px; margin-top: 6px; }
     ＋ Add Substrate
   </button>
 
+  <!-- v3.2: printer's marks (unchanged in 3.3) -->
+  <div class="card">
+    <h2>Printer's Marks</h2>
+    <div class="toggle-row" title="Takes crop marks, bleed marks, registration targets, color bars and page info out of PDFs as they are added. Art that bleeds is never touched.">
+      <label class="toggle-switch">
+        <input type="checkbox" id="pm-strip-marks" checked>
+        <span class="toggle-slider"></span>
+      </label>
+      <span class="toggle-label">Strip printer's marks</span>
+      <span class="toggle-hint">Crop, bleed &amp; registration marks, color bars, page info &middot; applies to files added after changing it</span>
+    </div>
+  </div>
+
   <!-- Branding toggle -->
   <div class="card">
     <h2>Branding</h2>
@@ -885,7 +2086,20 @@ function addAcceptedFilesToGroup(group, gid, fileArray) {
     }
   }
   var pdfPromises = pdfs.map(function(f) {
-    return f.arrayBuffer().then(function(buf) {
+    return f.arrayBuffer().then(function(buf0) {
+      // v3.2: printer's marks stripped (option), trim read from crop marks when there is no TrimBox
+      var pmStrip = !document.getElementById('pm-strip-marks') || document.getElementById('pm-strip-marks').checked;
+      return SpotSep.stripMarks(PDFLib, new Uint8Array(buf0), { strip: pmStrip }).then(function(cm) {
+        if (cm.summary) f._marksRemoved = cm.summary;
+        if (cm.pages && cm.pages.some(function(p) { return p.fromMarks; })) f._trimFromMarks = true;
+        if (!cm.bytes) return buf0;
+        console.log('v3.2 printer marks', f.name, cm.summary, JSON.stringify(cm.pages));
+        var info = { m: f._marksRemoved, t: f._trimFromMarks };
+        f = new File([cm.bytes], f.name, { type: 'application/pdf', lastModified: f.lastModified });
+        f._marksRemoved = info.m; f._trimFromMarks = info.t;
+        return cm.bytes.buffer.slice(cm.bytes.byteOffset, cm.bytes.byteOffset + cm.bytes.byteLength);
+      }).catch(function(e) { console.warn('v3.2 printer marks: skipped', e); return buf0; });
+    }).then(function(buf) {
       var rawBytes = new Uint8Array(buf);
       var hasOpw = false;
       try {
@@ -943,6 +2157,17 @@ function processNextRasterInGroup(group, gid) {
   });
 }
 
+// v3.2: strip printer's marks from a back PDF the same way as the fronts
+function pm32Strip(file) {
+  var on = !document.getElementById('pm-strip-marks') || document.getElementById('pm-strip-marks').checked;
+  return file.arrayBuffer().then(function(b) { return SpotSep.stripMarks(PDFLib, new Uint8Array(b), { strip: on }); }).then(function(cm) {
+    if (!cm.bytes) { if (cm.summary) file._marksRemoved = cm.summary; return file; }
+    var nf = new File([cm.bytes], file.name, { type: 'application/pdf', lastModified: file.lastModified });
+    nf._marksRemoved = cm.summary; nf._trimFromMarks = cm.pages.some(function(p) { return p.fromMarks; });
+    console.log('v3.2 printer marks (back)', file.name, cm.summary);
+    return nf;
+  }).catch(function(e) { console.warn('v3.2 printer marks (back): skipped', e); return file; });
+}
 function renderGroupFileList(group, gid) {
   var fileList = document.getElementById('sg-flist-' + gid);
   var fileItems = document.getElementById('sg-fitems-' + gid);
@@ -993,6 +2218,8 @@ function renderGroupFileList(group, gid) {
     if (entry.type === 'raster') {
       infoText = entry.rasterMeta.trimW.toFixed(1) + '\" \u00d7 ' + entry.rasterMeta.trimH.toFixed(1) + '\" \u00b7 ' + entry.rasterMeta.dpi + ' DPI';
     }
+    if (entry.file._marksRemoved) infoText += ' · Marks removed: ' + entry.file._marksRemoved; // v3.2
+    if (entry.file._trimFromMarks) infoText += ' · Trim from crop marks';
     var savedQty = entry.perQty || '';
     var savedScale = entry.perScale || '';
     var wpBtnHtml = '';
@@ -1210,7 +2437,7 @@ _backFileInput.addEventListener('change', function() {
   }
 
   if (isPdfFile(backFile.name)) {
-    backFile.arrayBuffer().then(function(buf) {
+    pm32Strip(backFile).then(function(sf) { backFile = sf; return backFile.arrayBuffer(); }).then(function(buf) { // v3.2
       var bufCopy = buf.slice(0);
       return pdfjsLib.getDocument({ data: bufCopy }).promise.then(function(pdf) {
         var n = pdf.numPages;
@@ -1260,7 +2487,7 @@ _backsAllFileInput.addEventListener('change', function() {
   if (faceIndices.length === 0) return;
 
   if (isPdfFile(backFile.name)) {
-    backFile.arrayBuffer().then(function(buf) {
+    pm32Strip(backFile).then(function(sf) { backFile = sf; return backFile.arrayBuffer(); }).then(function(buf) { // v3.2
       var bufCopy = buf.slice(0);
       return pdfjsLib.getDocument({ data: bufCopy }).promise.then(function(pdf) {
         var n = pdf.numPages;
@@ -1406,7 +2633,7 @@ function showOpwBackModal(group, gid) {
     }
 
     if (isPdfFile(backFile.name)) {
-      backFile.arrayBuffer().then(function(buf) {
+      pm32Strip(backFile).then(function(sf) { backFile = sf; return backFile.arrayBuffer(); }).then(function(buf) { // v3.2
         return pdfjsLib.getDocument({ data: buf }).promise.then(function(pdf) {
           var n = pdf.numPages;
           pdf.destroy();
@@ -2217,6 +3444,26 @@ function cmykToHex(c, m, y, k) {
   return '#' + ('0'+r.toString(16)).slice(-2) + ('0'+g.toString(16)).slice(-2) + ('0'+b.toString(16)).slice(-2);
 }
 
+// Pick the Zund / die color actually used for the cut. Primary cut names
+// (Dieline, CutContour, Thru-cut, etc.) beat crease, score and other finishing
+// colors. If several cut names are present, this list is the priority order.
+function pickZundSpot(spots) {
+  var list = spots || [];
+  var cutKeys = ['dieline','cutcontour','thrucut','die','diecut','trim','cutter','cut'];
+  var i, k;
+  for (i = 0; i < list.length; i++) if (list[i].type === 'die') return list[i];
+  for (k = 0; k < cutKeys.length; k++) {
+    for (i = 0; i < list.length; i++) if (list[i].key === cutKeys[k]) return list[i];
+  }
+  var finishKeys = ['kisscut','vcut','bevelcut','route','router','engrave','drill','punch','score','crease','fold','perf','perfcut'];
+  for (k = 0; k < finishKeys.length; k++) {
+    for (i = 0; i < list.length; i++) if (list[i].key === finishKeys[k] || list[i].type === 'finishing') {
+      if (finishKeys.indexOf(list[i].key) >= 0) return list[i];
+    }
+  }
+  return null;
+}
+
 function findSpotColors(uint8Array) {
   // Search raw PDF bytes for /Separation /Name entries (spot color definitions)
   // Catches ALL spot colors — known finishing names AND unknown PMS/custom spots.
@@ -2683,7 +3930,7 @@ function showSpotColorClassification(spotColors) {
         sel.appendChild(o);
       });
       // Pre-select based on auto-detection
-      if (sc.type === 'white') sel.value = 'white';
+      if (sc.type === 'white' || SpotSep.isWhiteName(sc.rawName)) sel.value = 'white'; // v3
       else sel.value = 'spot';
 
       item.appendChild(swatch);
@@ -3991,6 +5238,134 @@ function renderPdfPageToImage(file, pageNum) {
   });
 }
 
+
+// =====================================================================
+// v3: SPOT SEPARATION — white plate split off in the browser (SpotSep)
+// =====================================================================
+var _pm3SepCache = new Map(); // File -> {key, promise}
+function pm3PrepareSpots(item, rawBytes, spotColors) {
+  var p = Promise.resolve(spotColors);
+  // a white plate file is attached: white spots need no question
+  if (item.whitePlateFile && spotColors) {
+    spotColors.forEach(function(sc) {
+      if (sc.needsClassification) {
+        var rawLower = sc.rawName.replace(/[\s_-]/g, '').toLowerCase();
+        if (/^(opw\d*|white|spotwhite|whiteink|opaquewhite)$/.test(rawLower) || SpotSep.isWhiteName(sc.rawName)) {
+          sc.type = 'white'; sc.needsClassification = false;
+          _spotClassificationCache[sc.key] = { type: 'white' };
+        }
+      }
+    });
+  }
+  if (spotColors && spotColors.some(function(sc) { return sc.needsClassification; })) {
+    progressOverlay.classList.remove('active');
+    p = showSpotColorClassification(spotColors).then(function(classified) {
+      cancelDelayedSpin(); progressOverlay.classList.add('active');
+      return classified;
+    });
+  }
+  return p.then(function(classified) {
+    classified = classified || [];
+    var whiteNames = [], notWhite = {};
+    classified.forEach(function(sc) {
+      if (sc.type === 'white') { if (whiteNames.indexOf(sc.rawName) < 0) whiteNames.push(sc.rawName); }
+    });
+    // anything the user set to Spot / Die / Score / Ignore stays out of the white plate
+    (spotColors || []).forEach(function(sc) { if (sc.type !== 'white' || sc._ignore) notWhite[sc.rawName] = true; });
+    whiteNames = whiteNames.filter(function(n) { return !notWhite[n]; });
+    return SpotSep.scan(PDFLib, new Uint8Array(rawBytes)).then(function(scan) {
+      // white that hides only inside images / forms
+      scan.forEach(function(pg) { pg.spots.forEach(function(s) {
+        if (s.type === 'White' && !notWhite[s.name] && whiteNames.indexOf(s.name) < 0) whiteNames.push(s.name);
+      }); });
+      if (!whiteNames.length) return { spotColors: classified, whiteNames: [] };
+      var key = whiteNames.slice().sort().join('|');
+      var c = _pm3SepCache.get(item.file);
+      if (!c || c.key !== key) {
+        c = { key: key, promise: Promise.all([
+          SpotSep.separate(PDFLib, new Uint8Array(rawBytes), { mode: 'print', targets: whiteNames }),
+          SpotSep.separate(PDFLib, new Uint8Array(rawBytes), { mode: 'white', targets: whiteNames })
+        ]) };
+        _pm3SepCache.set(item.file, c);
+      }
+      return c.promise.then(function(rs) {
+        console.log('v3 white separation', item.file.name, whiteNames, rs[0].stats, rs[1].stats);
+        return {
+          spotColors: classified, whiteNames: whiteNames,
+          printFile: new File([rs[0].bytes], item.file.name, { type: 'application/pdf', lastModified: item.file.lastModified }),
+          whiteBytes: rs[1].bytes, pagesWithTarget: rs[1].pagesWithTarget
+        };
+      });
+    });
+  }).catch(function(err) {
+    console.error('v3 white separation failed — proof uses the file as-is', err);
+    return { spotColors: spotColors, whiteNames: [], error: err };
+  });
+}
+
+// Auto white-plate thumbnail: rendered from the separated plate, cropped exactly like the art
+function pm3AutoWhiteThumb(item, result) {
+  var sep = item._pm3;
+  if (result.whitePlateThumb || !sep || !sep.whiteBytes) return Promise.resolve();
+  var pgNum = item.pageNum || 1;
+  if (sep.pagesWithTarget && !sep.pagesWithTarget[pgNum - 1]) return Promise.resolve();
+  return pdfjsLib.getDocument({ data: new Uint8Array(sep.whiteBytes) }).promise.then(function(pdf) {
+    return pdf.getPage(pgNum).then(function(page) {
+      var vp1 = page.getViewport({ scale: 1 });
+      var box = (result.dieLineBox && result.dieLineBox.x1 !== undefined) ? result.dieLineBox
+              : (result.trimBox && result.trimBox.x1 !== undefined) ? result.trimBox : null;
+      var bw = box ? (box.x2 - box.x1) : vp1.width, bh = box ? (box.y2 - box.y1) : vp1.height;
+      var scale = Math.min(8, 1800 / Math.max(bw, bh));
+      var vp = page.getViewport({ scale: scale });
+      var canvas = document.createElement('canvas');
+      canvas.width = Math.round(vp.width); canvas.height = Math.round(vp.height);
+      var ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+      return page.render({ canvasContext: ctx, viewport: vp }).promise.then(function() {
+        pdf.destroy();
+        var out = canvas;
+        if (box) {
+          var cx = Math.max(0, Math.round(box.x1 * scale)), cy = Math.max(0, Math.round((vp1.height - box.y2) * scale));
+          var cw = Math.min(Math.round(bw * scale), canvas.width - cx), ch = Math.min(Math.round(bh * scale), canvas.height - cy);
+          if (cw > 10 && ch > 10) {
+            out = document.createElement('canvas'); out.width = cw; out.height = ch;
+            out.getContext('2d').drawImage(canvas, cx, cy, cw, ch, 0, 0, cw, ch);
+          }
+        }
+        var octx = out.getContext('2d'), id = octx.getImageData(0, 0, out.width, out.height), d = id.data;
+        for (var i = 0; i < d.length; i += 4) { var g = (d[i] * 77 + d[i+1] * 150 + d[i+2] * 29 + 128) >> 8; d[i] = d[i+1] = d[i+2] = g; }
+        octx.putImageData(id, 0, 0);
+        result.whitePlateThumb = { dataUrl: out.toDataURL('image/jpeg', 0.9), width: out.width, height: out.height,
+                                   spotName: sep.whiteNames.join(' + '), auto: true };
+      });
+    });
+  }).catch(function(err) { console.warn('v3 white plate thumbnail failed', err); });
+}
+
+// Browser render used only when the render server cannot be reached
+function pm3BrowserRender(err, file, pageNum, dpi) {
+  console.warn('Render server failed (' + (err && err.message) + ') — rendering in the browser instead');
+  return file.arrayBuffer().then(function(ab) {
+    return pdfjsLib.getDocument({ data: new Uint8Array(ab) }).promise.then(function(pdf) {
+      return pdf.getPage(pageNum).then(function(page) {
+        var vp1 = page.getViewport({ scale: 1 }), scale = dpi / 72;
+        while (vp1.width * scale * vp1.height * scale > 40000000 && scale > 0.3) scale *= 0.8;
+        var vp = page.getViewport({ scale: scale });
+        var canvas = document.createElement('canvas');
+        canvas.width = Math.round(vp.width); canvas.height = Math.round(vp.height);
+        var ctx = canvas.getContext('2d'); ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+        return page.render({ canvasContext: ctx, viewport: vp }).promise.then(function() {
+          var n = pdf.numPages; pdf.destroy();
+          applyCMYKSimulation(canvas);
+          var pages = []; pages[0] = { dataUrl: canvas.toDataURL('image/jpeg', 0.92) };
+          for (var i = 1; i < n; i++) pages.push(pages[0]);
+          return { pages: pages, _browserFallback: true };
+        });
+      });
+    });
+  });
+}
+
 // ── Draw one proof page onto jsPDF ──
 function drawProofPage(doc, frontImg, opts) {
   // Determine layout based on white plates and double-sided
@@ -4176,39 +5551,25 @@ function drawProofPage(doc, frontImg, opts) {
     }
   }
 
-  // ── Zünd Cut Color Reference (shown when die line is detected) ──
+  // ── Zünd cut color (one swatch of the die/cut color actually in the file) ──
   if (hasDieLine) {
+    var zSpot = pickZundSpot(frontImg.spotColors) || (backImg && pickZundSpot(backImg.spotColors));
+    var zName = (zSpot && (zSpot.rawName || zSpot.name)) || 'Die line';
+    var zColor = (zSpot && ((zSpot.tintColor && zSpot.tintColor !== '#ffffff' && zSpot.tintColor !== '#000000') ? zSpot.tintColor : zSpot.color)) || '#FF00FF';
     y += 0.25;
     doc.setFont('helvetica', 'bold'); doc.setFontSize(8);
     doc.setTextColor(BLACK);
-    doc.text('Z\u00fcnd Cut Colors', rpX, y + 0.1);
-    y += 0.2;
-    var zundColors = [
-      { name: 'Thru-cut',   r:57,  g:83,  b:164 },
-      { name: 'Kiss-cut',   r:238, g:50,  b:43  },
-      { name: 'Crease',     r:25,  g:178, b:75  },
-      { name: 'Score',      r:169, g:29,  b:34  },
-      { name: 'Route',      r:50,  g:43,  b:112 },
-      { name: 'Engrave',    r:207, g:217, b:53  },
-      { name: 'V-cut',      r:103, g:108, b:46  },
-      { name: 'Bevel-cut',  r:20,  g:87,  b:44  },
-      { name: 'Drill',      r:29,  g:90,  b:133 },
-      { name: 'Punch',      r:96,  g:158, b:213 },
-      { name: 'Register',   r:0,   g:0,   b:0   }
-    ];
-    var zCol1X = rpX;
-    var zCol2X = rpX + 1.4;
-    for (var zi = 0; zi < zundColors.length; zi++) {
-      var zc = zundColors[zi];
-      var zx = zi % 2 === 0 ? zCol1X : zCol2X;
-      var zy = y + Math.floor(zi / 2) * 0.16;
-      doc.setFillColor(zc.r, zc.g, zc.b);
-      doc.rect(zx, zy, 0.1, 0.1, 'F');
-      doc.setFont('helvetica', 'normal'); doc.setFontSize(6.5);
-      doc.setTextColor(GRAY);
-      doc.text(zc.name, zx + 0.14, zy + 0.08);
-    }
-    y += Math.ceil(zundColors.length / 2) * 0.16 + 0.05;
+    doc.text('Z\u00fcnd Cut Color', rpX, y + 0.1);
+    y += 0.18;
+    var zSw = 0.22;
+    doc.setFillColor(zColor);
+    doc.rect(rpX, y, zSw, zSw, 'F');
+    doc.setDrawColor('#cccccc'); doc.setLineWidth(0.008);
+    doc.rect(rpX, y, zSw, zSw, 'S');
+    doc.setFont('helvetica', 'normal'); doc.setFontSize(9);
+    doc.setTextColor(BLACK);
+    doc.text(zName, rpX + zSw + 0.1, y + 0.15);
+    y += zSw + 0.1;
   }
 
   // ══════════════════════════════════════════════════
@@ -5191,7 +6552,12 @@ window.generateProof = function() {
             var spotColors = findSpotColors(rawBytes);
 
             var bufCopy = buf.slice ? buf.slice(0) : new Uint8Array(buf).buffer;
-            return pdfjsLib.getDocument({ data: bufCopy }).promise.then(function(pdf) {
+            // v3: classify spots first, then split the white plate off in the browser
+            return pm3PrepareSpots(item, rawBytes, spotColors).then(function(sep) {
+              item._pm3 = sep;
+              if (sep && sep.spotColors) spotColors = sep.spotColors;
+              return pdfjsLib.getDocument({ data: bufCopy }).promise;
+            }).then(function(pdf) {
               return pdf.getPage(item.pageNum || 1).then(function(page) {
                 var vp = page.getViewport({ scale: 1.0 });
                 var widthIn = vp.width / 72;
@@ -5202,7 +6568,10 @@ window.generateProof = function() {
                 // Cap at 600 DPI — beyond that is diminishing returns
                 renderDpi = Math.min(renderDpi, 600);
 
-          return queueServerRender(item.file, renderDpi, 95, String(item.pageNum)).then(function(serverData) {
+          var pm3RenderFile = (item._pm3 && item._pm3.printFile) || item.file; // v3: white removed
+          return queueServerRender(pm3RenderFile, renderDpi, 95, String(item.pageNum)).catch(function(err) {
+            return pm3BrowserRender(err, pm3RenderFile, item.pageNum || 1, renderDpi); // v3: fallback if the server is down
+          }).then(function(serverData) {
             if (!serverData.pages || serverData.pages.length === 0) {
               throw new Error('Server returned no pages');
             }
@@ -5381,8 +6750,10 @@ window.generateProof = function() {
               });
             }
 
-            delete result._rawBytes;
-            return result;
+            return pm3AutoWhiteThumb(item, result).then(function() { // v3
+              delete result._rawBytes;
+              return result;
+            });
           });
           });
         } // end server rendering
