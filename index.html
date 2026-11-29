@@ -1,6 +1,6 @@
 <!DOCTYPE html>
 <!-- Copyright Scott Jehlik, DBA Mad Artist Graphics -->
-<!-- ProofmakerPro3.3: Pro3.2 + one Zund swatch (the file's die color) in place of the full cut-color catalog slug -->
+<!-- ProofmakerPro3.4: Pro3.3 + gradient-filled copy (shadings) now knocks out of the white plate when it does not overprint, like a RIP -->
 <html lang="en">
 <head>
 <meta charset="UTF-8">
@@ -22,7 +22,7 @@
 <script>
 /* ===================================================================
    SpotSep v1 — in-browser spot colour separation
-   (Mad Artist Graphics · shared by Smart Imposer v11 and ProofmakerPro3.2 / 3.3)
+   (Mad Artist Graphics · shared by Smart Imposer v12 and ProofmakerPro3.4)
    Everything runs locally with pdf-lib; no file leaves the computer.
    Modes:
      'print' : remove everything painted in the target spots (white / die)
@@ -407,7 +407,13 @@
           var shd = dget(ctx, resources, 'Shading'), sh = sn2 && shd ? lookup(ctx, shd.get(L.PDFName.of(sn2))) : null;
           var shT = shadingTarget(ctx, sh, resources) === true;
           if (shT) { ctx.stats.targetPaint++; ctx.stats.shadings++; ctx.usedTarget = true; }
-          if (mode === 'print' ? shT : !shT) { rep(op, ''); ctx.stats.removed++; }
+          if (mode === 'print' ? shT : !shT) {
+            // v12: a gradient (shading) fill that does NOT overprint knocks the white plate out, exactly like
+            // any other CMYK paint (Illustrator gradient-filled title copy is drawn as clip + shading).
+            var shKO = mode === 'white' && !shT && !st.opF ? whiteShadingName(ctx, sh, shd) : null;
+            if (shKO) { rep(op, shKO === '*' ? 'q 1 g -32000 -32000 64000 64000 re f Q' : '/' + shKO + ' sh'); ctx.stats.knockout++; ctx.stats.shadingKnockout = (ctx.stats.shadingKnockout || 0) + 1; }
+            else { rep(op, ''); ctx.stats.removed++; }
+          }
           break;
         }
         case 'BI': {
@@ -482,6 +488,25 @@
     var nm = null;
     xd.entries().forEach(function (e) { if (!nm && e[1] instanceof L.PDFRef && e[1].toString() === ref.toString()) nm = e[0].decodeText(); });
     if (!nm) { var i = 0; do { nm = 'SSko' + (i++); } while (xd.get(L.PDFName.of(nm))); xd.set(L.PDFName.of(nm), ref); }
+    return nm;
+  }
+  // v12: white copy of a shading, same geometry/extend, colour = 1 (gray).  Returns its resource name,
+  // '*' when it cannot be cloned (caller fills the clip with white), or null.
+  function whiteShadingName(ctx, sh, shd) {
+    var L = ctx.L, C = ctx.C;
+    if (!sh || !shd) return '*';
+    var st = numVal(ctx, dget(ctx, sh, 'ShadingType'));
+    if ((st !== 2 && st !== 3) || !(sh instanceof L.PDFDict)) return '*';
+    if (!ctx.whiteSh) ctx.whiteSh = new Map();
+    var key = sh;
+    var nm = ctx.whiteSh.get(key);
+    if (nm && shd.get(L.PDFName.of(nm))) return nm;
+    var d = C.obj({ ShadingType: st, ColorSpace: 'DeviceGray', Domain: [0, 1] });
+    ['Coords', 'Extend', 'BBox'].forEach(function (k) { var v = sh.get(L.PDFName.of(k)); if (v) d.set(L.PDFName.of(k), v); });
+    d.set(L.PDFName.of('Function'), C.register(C.obj({ FunctionType: 2, Domain: [0, 1], C0: [1], C1: [1], N: 1 })));
+    var ref = C.register(d), i = 0;
+    do { nm = 'SSwh' + (i++); } while (shd.get(L.PDFName.of(nm)));
+    shd.set(L.PDFName.of(nm), ref); ctx.whiteSh.set(key, nm);
     return nm;
   }
   function use(usedX, dict, name) {
@@ -1197,7 +1222,7 @@
     return { bytes: ob, pages: info, found: found, summary: summary, totals: tot };
   }
 
-  var api = { version: '1.2', classifySpot: classifySpot, isWhiteName: isWhiteName, scan: scan, separate: separate,
+  var api = { version: '1.3', classifySpot: classifySpot, isWhiteName: isWhiteName, scan: scan, separate: separate,
               encodeGrayTiff: encodeGrayTiff, renderPageGray: renderPageGray, parseOps: parseOps, cropMarks: cropMarks, stripMarks: stripMarks, _norm: norm };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.SpotSep = api;
