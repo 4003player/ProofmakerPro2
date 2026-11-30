@@ -1,6 +1,6 @@
 <!DOCTYPE html>
 <!-- Copyright Scott Jehlik, DBA Mad Artist Graphics -->
-<!-- ProofmakerPro3.4: Pro3.3 + gradient-filled copy (shadings) now knocks out of the white plate when it does not overprint, like a RIP -->
+<!-- ProofmakerPro3.7: Pro3.6 + UserUnit bleed/size labels are true size; on-sheet cap/target is 600 dpi (UserUnit files are boosted to 600, not left at ~367). Color path unchanged. -->
 <html lang="en">
 <head>
 <meta charset="UTF-8">
@@ -22,7 +22,7 @@
 <script>
 /* ===================================================================
    SpotSep v1 — in-browser spot colour separation
-   (Mad Artist Graphics · shared by Smart Imposer v12 and ProofmakerPro3.4)
+   (Mad Artist Graphics · shared by Smart Imposer v12 and ProofmakerPro3.7)
    Everything runs locally with pdf-lib; no file leaves the computer.
    Modes:
      'print' : remove everything painted in the target spots (white / die)
@@ -3641,6 +3641,208 @@ function findSpotColors(uint8Array) {
 // colorspace, losing setColorN. When die spots are confirmed in raw bytes
 // but no setColorN appears in ops, collect ALL stroked closed paths — die
 // lines are stroked while visible artwork is filled.
+
+
+// v3.7: Proof images target up to 600 dpi at the size they are drawn on the
+// proof sheet. Prefer asking Fly for that DPI (fewer pixels over the wire).
+// Oversize / UserUnit files are boosted to 600 dpi on the sheet (they otherwise
+// land around 367). Normal files already under 600 keep their existing request;
+// files that would go over are capped. If a crop still leaves the image over
+// the cap, downsample in the same RGB JPEG path (no color-profile change).
+var PROOF_MAX_ONSHEET_DPI = 600;
+
+function estimateProofPanelDraw(aspectWoverH, panelCount) {
+  if (!(aspectWoverH > 0)) aspectWoverH = 1;
+  panelCount = Math.max(1, panelCount || 1);
+  var PW = panelCount >= 4 ? 17 : (panelCount >= 3 ? 14 : 11);
+  var PH = 8.5;
+  var M = 0.5, rpW = 2.8, dimM = 0.35;
+  var artW = PW - M - rpW - M - 0.3;
+  var artH = PH - 2 * M;
+  var availW, availH;
+  if (panelCount >= 3) {
+    var gapM = 0.15;
+    availW = (artW - dimM - gapM * (panelCount - 1)) / panelCount;
+    availH = artH - dimM - 0.55;
+  } else if (panelCount === 2) {
+    var gapD = 0.2;
+    availW = (artW - dimM - gapD) / 2;
+    availH = artH - dimM - 0.55;
+  } else {
+    availW = artW - dimM;
+    availH = artH - dimM - 0.3;
+  }
+  if (availW < 0.5) availW = 0.5;
+  if (availH < 0.5) availH = 0.5;
+  var drawW = availW;
+  var drawH = drawW / aspectWoverH;
+  if (drawH > availH) { drawH = availH; drawW = drawH * aspectWoverH; }
+  return { drawW: drawW, drawH: drawH };
+}
+
+function proofPanelCountForItem(item) {
+  var n = (item && item._proofPanels) ? item._proofPanels : 1;
+  if (item && ((item.whitePlateFile) || (item._pm3 && item._pm3.whiteNames && item._pm3.whiteNames.length))) n += 1;
+  return Math.max(1, n);
+}
+
+// baseDpi is the existing request (min-2400px boost, 150 floor, 600 cap, from MediaBox size).
+// sourceWIn/sourceHIn are the inches that renderDpi maps to (stored MediaBox / trim, not UserUnit-true size).
+function capDpiForProofSheet(baseDpi, sourceWIn, sourceHIn, panelCount, userUnit) {
+  if (!(baseDpi > 0) || !(sourceWIn > 0) || !(sourceHIn > 0)) return baseDpi;
+  var draw = estimateProofPanelDraw(sourceWIn / sourceHIn, panelCount);
+  var onSheet = Math.min(sourceWIn * baseDpi / draw.drawW, sourceHIn * baseDpi / draw.drawH);
+  var dpiForTarget = Math.min(PROOF_MAX_ONSHEET_DPI * draw.drawW / sourceWIn, PROOF_MAX_ONSHEET_DPI * draw.drawH / sourceHIn);
+  dpiForTarget = Math.max(1, Math.round(dpiForTarget));
+  var uu = (userUnit && userUnit > 1.001) ? userUnit : 1;
+  var out;
+  if (uu > 1) {
+    // Oversize files otherwise land well under the cap (~367 dpi). Aim for 600 on the sheet.
+    out = dpiForTarget;
+  } else if (onSheet > PROOF_MAX_ONSHEET_DPI + 1) {
+    out = Math.min(baseDpi, dpiForTarget);
+  } else {
+    out = baseDpi;
+  }
+  if (out !== baseDpi) {
+    console.log('v3.7 proof-sheet DPI: base ' + baseDpi + ' (' + Math.round(onSheet) + ' on sheet) → ' + out + ' DPI (~' + PROOF_MAX_ONSHEET_DPI + ' on sheet, draw ' + draw.drawW.toFixed(2) + '" × ' + draw.drawH.toFixed(2) + '" of ' + sourceWIn.toFixed(2) + '" × ' + sourceHIn.toFixed(2) + '" art)');
+  }
+  return out;
+}
+
+function downsampleJpegToMaxDpi(dataUrl, pixW, pixH, drawW, drawH, quality) {
+  quality = (quality == null) ? 0.95 : quality;
+  if (!(pixW > 0 && pixH > 0 && drawW > 0 && drawH > 0) || !dataUrl) {
+    return Promise.resolve({ dataUrl: dataUrl, width: pixW, height: pixH });
+  }
+  var dpi = Math.min(pixW / drawW, pixH / drawH);
+  if (!(dpi > PROOF_MAX_ONSHEET_DPI + 2)) {
+    return Promise.resolve({ dataUrl: dataUrl, width: pixW, height: pixH, dpi: dpi });
+  }
+  var scale = PROOF_MAX_ONSHEET_DPI / dpi;
+  var nw = Math.max(1, Math.round(pixW * scale));
+  var nh = Math.max(1, Math.round(pixH * scale));
+  console.log('v3.6 client downsample to 500 dpi on sheet: ' + pixW + '×' + pixH + ' @ ' + Math.round(dpi) + ' dpi → ' + nw + '×' + nh);
+  return new Promise(function(resolve) {
+    var img = new Image();
+    img.onload = function() {
+      function finish(canvas) {
+        resolve({ dataUrl: canvas.toDataURL('image/jpeg', quality), width: nw, height: nh, dpi: PROOF_MAX_ONSHEET_DPI, _capped: true });
+      }
+      var fallback = function() {
+        var c = document.createElement('canvas');
+        c.width = nw; c.height = nh;
+        var ctx = c.getContext('2d');
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(img, 0, 0, nw, nh);
+        finish(c);
+      };
+      if (typeof createImageBitmap === 'function') {
+        createImageBitmap(img, { resizeWidth: nw, resizeHeight: nh, resizeQuality: 'high' }).then(function(bmp) {
+          var c = document.createElement('canvas');
+          c.width = nw; c.height = nh;
+          c.getContext('2d').drawImage(bmp, 0, 0);
+          if (bmp.close) bmp.close();
+          finish(c);
+        }).catch(fallback);
+      } else {
+        fallback();
+      }
+    };
+    img.onerror = function() {
+      resolve({ dataUrl: dataUrl, width: pixW, height: pixH, dpi: dpi });
+    };
+    img.src = dataUrl;
+  });
+}
+
+function capResultImageToProofDpi(result, panelCount) {
+  if (!result || !result.imgDataUrl || !result.imgPixW) return Promise.resolve(result);
+  var aspect = result.imgPixW / (result.imgPixH || 1);
+  var draw = estimateProofPanelDraw(aspect, panelCount || 1);
+  return downsampleJpegToMaxDpi(result.imgDataUrl, result.imgPixW, result.imgPixH, draw.drawW, draw.drawH, 0.95).then(function(capped) {
+    result.imgDataUrl = capped.dataUrl;
+    result.imgPixW = capped.width;
+    result.imgPixH = capped.height;
+    if (capped._capped) result._dpiCapped = true;
+    return result;
+  });
+}
+
+function capWhiteThumbToProofDpi(thumb, aspectWoverH, panelCount) {
+  if (!thumb || !thumb.dataUrl || !thumb.width) return Promise.resolve(thumb);
+  var aspect = aspectWoverH || (thumb.width / (thumb.height || 1));
+  var draw = estimateProofPanelDraw(aspect, panelCount || 1);
+  return downsampleJpegToMaxDpi(thumb.dataUrl, thumb.width, thumb.height, draw.drawW, draw.drawH, 0.9).then(function(capped) {
+    thumb.dataUrl = capped.dataUrl;
+    thumb.width = capped.width;
+    thumb.height = capped.height;
+    return thumb;
+  });
+}
+
+// v3.5: Oversize PDFs use /UserUnit (often 10) so a 136" page is stored as a
+// 13.6" document. pdf.js reports the stored MediaBox size; Ghostscript on the
+// Fly.io render server rasterizes at the true size. Asking for 177 DPI of a
+// 136" page is ~24,000 x 11,000 pixels and can hit the server's 1 GB limit.
+// Fix: render at the stored document size (set UserUnit to 1 in a copy sent
+// to the server, or divide the requested DPI if that copy cannot be patched).
+// Trim / finished size written on the proof is the true size (MediaBox x UserUnit).
+function pageUserUnit(page) {
+  var u = page && page.userUnit;
+  return (u && u > 1.001) ? u : 1;
+}
+
+function patchUserUnitToOne(uint8Array) {
+  var needle = [0x2F,0x55,0x73,0x65,0x72,0x55,0x6E,0x69,0x74]; // /UserUnit
+  var u8 = new Uint8Array(uint8Array); // copy
+  var nChanged = 0;
+  for (var i = 0; i < u8.length - 12; i++) {
+    var hit = true;
+    for (var j = 0; j < needle.length; j++) {
+      if (u8[i + j] !== needle[j]) { hit = false; break; }
+    }
+    if (!hit) continue;
+    var k = i + needle.length;
+    while (k < u8.length && (u8[k] === 0x20 || u8[k] === 0x09 || u8[k] === 0x0D || u8[k] === 0x0A)) k++;
+    var start = k;
+    while (k < u8.length && ((u8[k] >= 0x30 && u8[k] <= 0x39) || u8[k] === 0x2E)) k++;
+    if (k === start) continue;
+    var num = '';
+    for (var t = start; t < k; t++) num += String.fromCharCode(u8[t]);
+    var v = parseFloat(num);
+    if (!(v > 1)) continue;
+    var len = k - start;
+    var repl = (len === 1) ? '1' : (len === 2) ? '1.' : ('1.' + Array(len - 1).join('0'));
+    if (repl.length !== len) continue;
+    for (t = 0; t < len; t++) u8[start + t] = repl.charCodeAt(t);
+    nChanged++;
+  }
+  return nChanged ? u8 : null;
+}
+
+function prepareOversizeRender(file, userUnit, renderDpi, isRewritten) {
+  if (!(userUnit > 1.001)) return Promise.resolve({ file: file, dpi: renderDpi, patched: false, userUnit: 1 });
+  return file.arrayBuffer().then(function(ab) {
+    var patched = patchUserUnitToOne(new Uint8Array(ab));
+    if (patched) {
+      console.log('v3.5 UserUnit ' + userUnit + ' — render at document size, ' + renderDpi + ' DPI (true size is ' + userUnit + 'x larger; Fly will not rasterize at full size)');
+      return {
+        file: new File([patched], file.name, { type: file.type || 'application/pdf', lastModified: file.lastModified }),
+        dpi: renderDpi, patched: true, userUnit: userUnit
+      };
+    }
+    if (isRewritten) {
+      console.log('v3.5 UserUnit ' + userUnit + ' — rewritten print file has no /UserUnit token; sending ' + renderDpi + ' DPI as-is');
+      return { file: file, dpi: renderDpi, patched: false, userUnit: userUnit };
+    }
+    var d = Math.max(1, Math.round(renderDpi / userUnit));
+    console.log('v3.5 UserUnit ' + userUnit + ' — could not patch PDF, sending dpi=' + d + ' instead of ' + renderDpi);
+    return { file: file, dpi: d, patched: false, userUnit: userUnit };
+  });
+}
+
 function detectDieLineFromOpList(opList, spotColors, viewport) {
   var dieKeys = ['cutcontour','thrucut','die','dieline','diecut','trim','cutter','cut'];
   var hasDieLine = spotColors.some(function(sc) { return dieKeys.indexOf(sc.key) >= 0; });
@@ -3772,8 +3974,9 @@ function detectDieLineFromOpList(opList, spotColors, viewport) {
   var unionW = (ux2 - ux1) / 72;
   var unionH = (uy2 - uy1) / 72;
 
-  // Union must be at least 2" in both dimensions
-  if (unionW < 2 || unionH < 2) return null;
+  // Union must be at least 2" in both dimensions (true size, including UserUnit)
+  var uuDie = (arguments.length > 3 && arguments[3] > 1) ? arguments[3] : 1;
+  if (unionW * uuDie < 2 || unionH * uuDie < 2) return null;
 
   return {
     widthIn: unionW, heightIn: unionH,
@@ -4949,12 +5152,12 @@ var _serverQueueDone = 0;
 // Persists until page refresh. Saves Fly.io round-trips.
 var _serverRenderCache = {};
 
-function _cacheKey(file, pages) {
-  return file.name + '|' + file.size + '|' + file.lastModified + '|' + (pages || 'all');
+function _cacheKey(file, pages, dpi) {
+  return file.name + '|' + file.size + '|' + file.lastModified + '|' + (pages || 'all') + '|dpi' + (dpi || '');
 }
 
 function queueServerRender(file, dpi, quality, pages) {
-  var key = _cacheKey(file, pages);
+  var key = _cacheKey(file, pages, dpi);
   if (_serverRenderCache[key]) {
     console.log('Server cache hit: ' + file.name + ' page=' + pages);
     return Promise.resolve(_serverRenderCache[key]);
@@ -5082,6 +5285,7 @@ function renderPdfPageToImage(file, pageNum) {
         var vp = page.getViewport({ scale: 1.0 });
         var widthIn = vp.width / 72;
         var heightIn = vp.height / 72;
+        var userUnit = pageUserUnit(page);
         // Pick the TrimBox that fits inside this page's MediaBox (closest match)
         var trimBox = null;
         if (allTrimBoxes.length === 1) {
@@ -5127,7 +5331,7 @@ function renderPdfPageToImage(file, pageNum) {
           page.getOperatorList()
         ]).then(function(renderResults) {
           var opList = renderResults[1];
-          var dieLineBox = detectDieLineFromOpList(opList, spotColors, vp);
+          var dieLineBox = detectDieLineFromOpList(opList, spotColors, vp, userUnit);
 
           // Upscale to target pixel count if we rendered at a capped scale
           if (scale < targetScale) {
@@ -5255,7 +5459,7 @@ function renderPdfPageToImage(file, pageNum) {
           var imgDataUrl = finalCanvas.toDataURL('image/jpeg', 0.85);
           var totalPages = pdf.numPages;
           pdf.destroy();
-          return { imgDataUrl: imgDataUrl, widthIn: widthIn, heightIn: heightIn, imgPixW: finalCanvas.width, imgPixH: finalCanvas.height, hasWhiteEdges: hasWhiteEdges, totalPages: totalPages, trimBox: trimBox, spotColors: spotColors, dieLineBox: dieLineBox, _rawBytes: rawBytesCopy };
+          return { imgDataUrl: imgDataUrl, widthIn: widthIn, heightIn: heightIn, imgPixW: finalCanvas.width, imgPixH: finalCanvas.height, hasWhiteEdges: hasWhiteEdges, totalPages: totalPages, trimBox: trimBox, spotColors: spotColors, dieLineBox: dieLineBox, userUnit: userUnit, _rawBytes: rawBytesCopy };
           }); // end pdfResizePromise.then
         });
       });
@@ -5484,12 +5688,17 @@ function drawProofPage(doc, frontImg, opts) {
   }
 
   var scale = parseFloat(opts.scale) || 1;
+  var userUnit = frontImg.userUnit || 1;
+  // If the user already set File Scale to 1/UserUnit, don't apply both
+  if (userUnit > 1 && Math.abs(scale * userUnit - 1) < 0.02) scale = 1;
 
   // Dimension priority: dieLineBox > trimBox > full page dims
   var hasDieLine = frontImg.dieLineBox && frontImg.dieLineBox.widthIn > 0;
+  // Compare trim vs media in true inches, so a 0.25" bleed on a UserUnit 10
+  // file (0.025" in the file) is still noticed.
   var hasTrim = !hasDieLine && frontImg.trimBox && (
-    Math.abs(frontImg.trimBox.widthIn - frontImg.widthIn) > 0.05 ||
-    Math.abs(frontImg.trimBox.heightIn - frontImg.heightIn) > 0.05
+    Math.abs(frontImg.trimBox.widthIn - frontImg.widthIn) * userUnit > 0.05 ||
+    Math.abs(frontImg.trimBox.heightIn - frontImg.heightIn) * userUnit > 0.05
   );
   var displayW, displayH;
   if (hasDieLine) {
@@ -5502,8 +5711,10 @@ function drawProofPage(doc, frontImg, opts) {
     displayW = frontImg.widthIn;
     displayH = frontImg.heightIn;
   }
-  var actualW = displayW / scale;
-  var actualH = displayH / scale;
+  // UserUnit: document size on disk is 1/N of the true trim (often 1/10).
+  // Render used the stored size; the proof writes the true size.
+  var actualW = displayW * userUnit / scale;
+  var actualH = displayH * userUnit / scale;
 
   if (scale !== 1) {
     var scaleLabel;
@@ -5516,16 +5727,20 @@ function drawProofPage(doc, frontImg, opts) {
       var reciprocal = 1 / scale;
       scaleLabel = (reciprocal > 1 && Math.abs(reciprocal - Math.round(reciprocal)) < 0.01) ? '1/' + Math.round(reciprocal) : Math.round(100 / scale) + '%';
     }
-    field('File Scale', scaleLabel + '  (file: ' + frontImg.widthIn.toFixed(2) + '"' + ' × ' + frontImg.heightIn.toFixed(2) + '"' + ')');
+    var fileSizeLabel = frontImg.widthIn.toFixed(2) + '"' + ' × ' + frontImg.heightIn.toFixed(2) + '"';
+    if (userUnit > 1) {
+      fileSizeLabel += ', true ' + (frontImg.widthIn * userUnit / scale).toFixed(2) + '"' + ' × ' + (frontImg.heightIn * userUnit / scale).toFixed(2) + '"';
+    }
+    field('File Scale', scaleLabel + '  (file: ' + fileSizeLabel + ')');
   }
 
   if (hasDieLine) {
     field('Die Size', fmtDim(actualW) + ' \u00d7 ' + fmtDim(actualH));
   } else if (hasTrim) {
-    var bleedH = ((frontImg.widthIn - frontImg.trimBox.widthIn) / 2).toFixed(3);
-    var bleedV = ((frontImg.heightIn - frontImg.trimBox.heightIn) / 2).toFixed(3);
+    var bleedH = (frontImg.widthIn - frontImg.trimBox.widthIn) / 2 * userUnit / scale;
+    var bleedV = (frontImg.heightIn - frontImg.trimBox.heightIn) / 2 * userUnit / scale;
     field('Trim Size', fmtDim(actualW) + ' \u00d7 ' + fmtDim(actualH));
-    field('Bleed', bleedH + '" sides / ' + bleedV + '" top & bottom');
+    field('Bleed', bleedH.toFixed(3) + '" sides / ' + bleedV.toFixed(3) + '" top & bottom');
   } else {
     field('Finished Size', fmtDim(actualW) + ' \u00d7 ' + fmtDim(actualH));
   }
@@ -6411,6 +6626,7 @@ window.generateProof = function() {
       var minProofPx = 2400;
       var renderDpi = Math.max(150, Math.ceil(minProofPx / longestIn));
       renderDpi = Math.min(renderDpi, 600); // cap — diminishing returns beyond 600
+      renderDpi = capDpiForProofSheet(renderDpi, rm.widthIn || longestIn, rm.heightIn || longestIn, proofPanelCountForItem(item));
       return queueServerRender(item.file, renderDpi, 95, '1').then(function(serverData) {
         if (!serverData.pages || serverData.pages.length === 0) {
           throw new Error('Server returned no pages for raster');
@@ -6477,6 +6693,16 @@ window.generateProof = function() {
 
     // Helper: get image data for a page plan item (PDF or raster)
     function getPageImage(item) {
+      return getPageImageRaw(item).then(function(result) {
+        var panels = proofPanelCountForItem(item);
+        return capResultImageToProofDpi(result, panels).then(function(result) {
+          if (!result || !result.whitePlateThumb) return result;
+          var asp = (result.imgPixW && result.imgPixH) ? (result.imgPixW / result.imgPixH) : null;
+          return capWhiteThumbToProofDpi(result.whitePlateThumb, asp, panels).then(function() { return result; });
+        });
+      });
+    }
+    function getPageImageRaw(item) {
       if (item.type === 'raster') {
         var rm = item.rasterMeta;
         var lower = item.filename.toLowerCase();
@@ -6500,6 +6726,7 @@ window.generateProof = function() {
                 var minProofPx_t = 2400;
                 var tiffRenderDpi = Math.max(150, Math.ceil(minProofPx_t / longestIn_t));
                 tiffRenderDpi = Math.min(tiffRenderDpi, 600);
+                tiffRenderDpi = capDpiForProofSheet(tiffRenderDpi, widthIn, heightIn, proofPanelCountForItem(item));
                 var targetScale = tiffRenderDpi / 72;
                 var maxPx = 16000000;
                 while (vp.width * targetScale * vp.height * targetScale > maxPx && targetScale > 0.5) {
@@ -6587,15 +6814,25 @@ window.generateProof = function() {
                 var vp = page.getViewport({ scale: 1.0 });
                 var widthIn = vp.width / 72;
                 var heightIn = vp.height / 72;
+                var userUnit = pageUserUnit(page);
+                // DPI is based on the stored document size (MediaBox), not true size.
+                // Small files still get the existing min-2400px upscale (capped at 600 DPI).
                 var longestIn = Math.max(widthIn, heightIn);
                 var minProofPx = 2400;
                 var renderDpi = Math.max(150, Math.ceil(minProofPx / longestIn));
                 // Cap at 600 DPI — beyond that is diminishing returns
                 renderDpi = Math.min(renderDpi, 600);
+                // v3.7: Fly rasters the full MediaBox (with UserUnit set to 1), so
+                // request DPI is computed from the stored page size, not the trim.
+                // A later downsample caps on-sheet dpi after any die/trim crop.
+                var proofPanels = proofPanelCountForItem(item);
+                renderDpi = capDpiForProofSheet(renderDpi, widthIn, heightIn, proofPanels, userUnit);
 
           var pm3RenderFile = (item._pm3 && item._pm3.printFile) || item.file; // v3: white removed
-          return queueServerRender(pm3RenderFile, renderDpi, 95, String(item.pageNum)).catch(function(err) {
-            return pm3BrowserRender(err, pm3RenderFile, item.pageNum || 1, renderDpi); // v3: fallback if the server is down
+          var pm3Rewritten = !!(item._pm3 && item._pm3.printFile);
+          return prepareOversizeRender(pm3RenderFile, userUnit, renderDpi, pm3Rewritten).then(function(oversize) {
+          return queueServerRender(oversize.file, oversize.dpi, 95, String(item.pageNum)).catch(function(err) {
+            return pm3BrowserRender(err, oversize.file, item.pageNum || 1, renderDpi); // v3: fallback if the server is down
           }).then(function(serverData) {
             if (!serverData.pages || serverData.pages.length === 0) {
               throw new Error('Server returned no pages');
@@ -6619,7 +6856,7 @@ window.generateProof = function() {
 
                   // Die line detection via operator list
                   return page.getOperatorList().then(function(opList) {
-                    var dieLineBox = detectDieLineFromOpList(opList, spotColors, vp);
+                    var dieLineBox = detectDieLineFromOpList(opList, spotColors, vp, userUnit);
                     pdf.destroy();
 
                     // Get rendered image pixel dimensions + crop to die/trim box
@@ -6684,6 +6921,7 @@ window.generateProof = function() {
                           trimBox: trimBox,
                           spotColors: spotColors,
                           dieLineBox: dieLineBox,
+                          userUnit: userUnit,
                           _serverRendered: true
                         });
                       };
@@ -6697,6 +6935,7 @@ window.generateProof = function() {
                           trimBox: trimBox,
                           spotColors: spotColors,
                           dieLineBox: dieLineBox,
+                          userUnit: userUnit,
                           _serverRendered: true
                         });
                       };
@@ -6706,6 +6945,7 @@ window.generateProof = function() {
                 });
               });
             });
+          });
           }).then(function(result) {
           var classifyPromise;
           // If white plate file is already attached (via + WP all pages), auto-classify
@@ -6800,6 +7040,8 @@ window.generateProof = function() {
       if (sheetIdx > 0) doc.addPage([8.5, 11], 'landscape');
 
       // Render front page
+      sheet.front._proofPanels = 1 + (sheet.back ? 1 : 0);
+      if (sheet.back) sheet.back._proofPanels = sheet.front._proofPanels;
       getPageImage(sheet.front).then(function(frontImg) {
         function finishSheet(backImg) {
           var pageLabel = '';
