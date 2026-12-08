@@ -1,6 +1,6 @@
 <!DOCTYPE html>
 <!-- Copyright Scott Jehlik, DBA Mad Artist Graphics -->
-<!-- ProofmakerPro3.8: Pro3.7 + full file names appear on hover (native title plus a light Apple tooltip) wherever the name is truncated. Color path unchanged. -->
+<!-- ProofmakerPro3.9: Pro3.8 + spot colors (including the die line) are now read from the PDF's structure (SpotSep.scan, the same kind of reader the Imposer uses) and merged with the old raw-byte scan, which stays as a fallback. Fixes a die that went missing when the file was bigger than ~6 MB and the Strip-printer's-marks rewrite moved the /Separation definition out of the byte windows (first 5 MB / last 1 MB) the old scan looked at. Colors, strip marks, proof layout and die-name lists unchanged. Earlier: ProofmakerPro3.8: Pro3.7 + full file names appear on hover. -->
 <html lang="en">
 <head>
 <meta charset="UTF-8">
@@ -2221,10 +2221,13 @@ function addAcceptedFilesToGroup(group, gid, fileArray) {
         return cm.bytes.buffer.slice(cm.bytes.byteOffset, cm.bytes.byteOffset + cm.bytes.byteLength);
       }).catch(function(e) { console.warn('v3.2 printer marks: skipped', e); return buf0; });
     }).then(function(buf) {
+      // v3.9: spot names from the PDF structure too (merged with the byte scan)
+      return findSpotColorsMerged(new Uint8Array(buf).slice()).then(function(sp) { buf._pm39spots = sp; return buf; });
+    }).then(function(buf) {
       var rawBytes = new Uint8Array(buf);
       var hasOpw = false;
       try {
-        var spots = findSpotColors(rawBytes);
+        var spots = buf._pm39spots || findSpotColors(rawBytes);
         for (var si = 0; si < spots.length; si++) {
           if (spots[si].type === 'white' && /^opw(\d*)$/i.test(spots[si].rawName.replace(/[\s_-]/g, ''))) {
             hasOpw = true; break;
@@ -4085,6 +4088,46 @@ function detectDieLineFromOpList(opList, spotColors, viewport) {
   };
 }
 
+// v3.9: merge spot names read from the PDF structure (SpotSep.scan) into the byte-scan list.
+// A spot found by either method is kept; the old scan's objects (tint swatches etc.) win when both
+// found it. New spots get the same object shape findSpotColors builds, with default swatches.
+function mergeScanIntoSpots(oldSpots, scan) {
+  var out = (oldSpots || []).slice();
+  if (!scan || !scan.length) return out;
+  var skipNames = { 'all': true, 'none': true, 'cyan': true, 'magenta': true, 'yellow': true, 'black': true };
+  scan.forEach(function(pg) {
+    (pg.spots || []).forEach(function(s) {
+      var rawName = String(s.name || '').trim();
+      if (!rawName) return;
+      var key = rawName.toLowerCase().replace(/[\s_-]/g, '');
+      if (!key || skipNames[key]) return;
+      if (out.some(function(f) { return f.key === key; })) return;
+      if (SPOT_COLOR_MAP[key]) {
+        out.push({ key: key, name: SPOT_COLOR_MAP[key].label, color: SPOT_COLOR_MAP[key].color,
+                   rawName: rawName, type: 'finishing', tintColor: null, _fromStructure: true });
+      } else {
+        var isLikelyWhite = /^(opw|white|spotwhite|whiteink|opaque\s*white|opw\s*\d*)$/i.test(rawName.replace(/[\s_-]/g, ''));
+        out.push({ key: key, name: rawName, color: '#888888', rawName: rawName,
+                   type: isLikelyWhite ? 'white' : 'unknown', tintColor: null,
+                   needsClassification: true, _fromStructure: true });
+      }
+    });
+  });
+  return out;
+}
+// Async: byte scan + structured scan merged. Never throws; falls back to the byte scan alone.
+function findSpotColorsMerged(rawBytes, scanPromise) {
+  var oldSpots = [];
+  try { oldSpots = findSpotColors(rawBytes); } catch (e) { console.warn('byte spot scan failed:', e); }
+  var sp = scanPromise || SpotSep.scan(PDFLib, new Uint8Array(rawBytes));
+  return Promise.resolve(sp).then(function(scan) {
+    return mergeScanIntoSpots(oldSpots, scan);
+  }).catch(function(e) {
+    console.warn('structured spot scan failed — using byte scan only', e);
+    return oldSpots;
+  });
+}
+
 function findTrimBox(uint8Array) {
   // Search raw PDF bytes for /TrimBox [x1 y1 x2 y2] (points, 72 per inch)
   var target = [0x2F,0x54,0x72,0x69,0x6D,0x42,0x6F,0x78]; // "/TrimBox"
@@ -5577,6 +5620,14 @@ function renderPdfPageToImage(file, pageNum) {
 // =====================================================================
 var _pm3SepCache = new Map(); // File -> {key, promise}
 function pm3PrepareSpots(item, rawBytes, spotColors) {
+  // v3.9: one structured scan (pdf-lib) feeds both the die/spot list and the white-plate check below
+  var scanP = SpotSep.scan(PDFLib, new Uint8Array(rawBytes).slice());
+  return scanP.catch(function(e) { console.warn('structured spot scan failed — using byte scan only', e); return null; })
+    .then(function(scan) {
+      return pm3PrepareSpotsInner(item, rawBytes, mergeScanIntoSpots(spotColors, scan), scan);
+    });
+}
+function pm3PrepareSpotsInner(item, rawBytes, spotColors, scan0) {
   var p = Promise.resolve(spotColors);
   // a white plate file is attached: white spots need no question
   if (item.whitePlateFile && spotColors) {
@@ -5606,7 +5657,7 @@ function pm3PrepareSpots(item, rawBytes, spotColors) {
     // anything the user set to Spot / Die / Score / Ignore stays out of the white plate
     (spotColors || []).forEach(function(sc) { if (sc.type !== 'white' || sc._ignore) notWhite[sc.rawName] = true; });
     whiteNames = whiteNames.filter(function(n) { return !notWhite[n]; });
-    return SpotSep.scan(PDFLib, new Uint8Array(rawBytes)).then(function(scan) {
+    return (scan0 ? Promise.resolve(scan0) : SpotSep.scan(PDFLib, new Uint8Array(rawBytes))).then(function(scan) {
       // white that hides only inside images / forms
       scan.forEach(function(pg) { pg.spots.forEach(function(s) {
         if (s.type === 'White' && !notWhite[s.name] && whiteNames.indexOf(s.name) < 0) whiteNames.push(s.name);
