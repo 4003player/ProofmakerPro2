@@ -1,5 +1,6 @@
 <!DOCTYPE html>
 <!-- Copyright Scott Jehlik, DBA Mad Artist Graphics -->
+<!-- ProofmakerPro4.3: ProofmakerPro4.2 with the white (OPW) separation features removed: no automatic white-plate separation, the art is rendered from the original file (white ink shows as the PDF viewer draws it), no white plate panel on the proof, and the + WP / + WP all pages buttons are gone. Dieline detection and drawing, + Back / + Backs all pages, Frame Cover handoff and the 4.2 in-browser rendering path are unchanged. -->
 <!-- ProofmakerPro4.2: ProofmakerPro4.1 with the spot color options removed: the "Spot Colors Detected" classification dialog (with its per-spot dropdowns Spot Plate / White / Die Line / Score / Ignore and white plate file pickers) and the "Spot White Plate Detected" backside pop-up no longer exist. Unknown spot colors are handled automatically with the dialog own defaults (white-named spots = White, everything else = Spot Plate), and backsides are attached with the existing + Back / + Backs all pages buttons. Rendering is done in the browser (PDF.js); files are no longer sent to the Ghostscript render server. -->
 <!-- ProofmakerPro4.1: ProofmakerPro4.0 + (1) takes the "no slug" proof file pushed from Frame Cover 1.3 (Send to Proofer), or a Frame Cover proof PDF dropped in by hand, and (2) on those proofs calls out the TRIM size and the FACE size with dimension lines, a thin face outline and the slits. Proofs of any other file are drawn exactly as in 4.0. (The clipped die line fix is NOT in this build.)
 <!-- ProofmakerPro4.0: Pro3.9 + the company branding is Mad Artist Graphics (toggle label and the logo printed on branded proofs); the white ink plate is called "Spot White" where the app names it; every white spot name is still recognised, OPW included, and W1 / Underbase are now recognised too; the backside-pairing prompt appears for any white-plate name, not only OPW. Earlier: ProofmakerPro3.9: Pro3.8 + spot colors (including the die line) are now read from the PDF's structure (SpotSep.scan, the same kind of reader the Imposer uses) and merged with the old raw-byte scan, which stays as a fallback. Fixes a die that went missing when the file was bigger than ~6 MB and the Strip-printer's-marks rewrite moved the /Separation definition out of the byte windows (first 5 MB / last 1 MB) the old scan looked at. Colors, strip marks, proof layout and die-name lists unchanged. Earlier: ProofmakerPro3.8: Pro3.7 + full file names appear on hover. -->
@@ -7,7 +8,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Proofmaker Pro 4.2</title>
+<title>Proofmaker Pro 4.3</title>
 
 <!-- PDF.js (legacy build - works without ES modules) -->
 <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
@@ -1730,7 +1731,7 @@ header p { color: #86868b; font-size: 14px; margin-top: 6px; }
 <!-- Main form -->
 <div class="container" id="form-section">
   <header>
-    <h1>📋 Proofmaker Pro <span style="font-size:0.6em;color:#86868b;font-weight:500;">4.2</span></h1>
+    <h1>📋 Proofmaker Pro <span style="font-size:0.6em;color:#86868b;font-weight:500;">4.3</span></h1>
     <p>Drop your print-ready PDFs or images and fill in the job details</p>
   </header>
 
@@ -2236,24 +2237,11 @@ function renderGroupFileList(group, gid) {
     var isMultiPage = entry.type === 'pdf' && entry.pdfTotalPages > 1 && !entry.isOpwBack;
     if (isMultiPage && entry.file.name !== lastSourceFile) {
       lastSourceFile = entry.file.name;
-      var allHaveWp = true;
-      for (var ci = 0; ci < group.files.length; ci++) {
-        if (group.files[ci].file.name === entry.file.name && !group.files[ci].isOpwBack && !group.files[ci].whitePlateFile) {
-          allHaveWp = false; break;
-        }
-      }
       var header = document.createElement('div');
       header.style.cssText = 'padding:4px 12px;background:#eef2ff;border-radius:8px 8px 0 0;margin-top:6px;font-size:11px;font-weight:600;color:#3730a3;display:flex;align-items:center;gap:8px;flex-wrap:wrap;';
       var escapedName = entry.file.name.replace(/'/g, "\\'");
-      if (allHaveWp) {
-        header.innerHTML = '<span class="fn-tip">\u{1F4C4} ' + escapeHtml(entry.file.name) + ' (' + entry.pdfTotalPages + ' pages)</span>' +
-          '<button class="wp-btn has-file" style="font-size:10px;" onclick="window._removeWhitePlateAll(' + gid + ',\'' + escapedName + '\')">\u2715 WP all</button>' +
-          '<button class="wp-btn" style="font-size:10px;border-color:#6366f1;color:#3730a3;" onclick="window._addBacksAll(' + gid + ',\'' + escapedName + '\')">+ Backs all pages</button>';
-      } else {
-        header.innerHTML = '<span class="fn-tip">\u{1F4C4} ' + escapeHtml(entry.file.name) + ' (' + entry.pdfTotalPages + ' pages)</span>' +
-          '<button class="wp-btn" style="font-size:10px;" onclick="window._addWhitePlateAll(' + gid + ',\'' + escapedName + '\')">+ WP all pages</button>' +
-          '<button class="wp-btn" style="font-size:10px;border-color:#6366f1;color:#3730a3;" onclick="window._addBacksAll(' + gid + ',\'' + escapedName + '\')">+ Backs all pages</button>';
-      }
+      header.innerHTML = '<span class="fn-tip">\u{1F4C4} ' + escapeHtml(entry.file.name) + ' (' + entry.pdfTotalPages + ' pages)</span>' +
+        '<button class="wp-btn" style="font-size:10px;border-color:#6366f1;color:#3730a3;" onclick="window._addBacksAll(' + gid + ',\'' + escapedName + '\')">+ Backs all pages</button>';
       setFileNameTip(header.querySelector('.fn-tip'), entry.file.name);
       fileItems.appendChild(header);
     } else if (!isMultiPage) {
@@ -2282,14 +2270,7 @@ function renderGroupFileList(group, gid) {
     var wpBtnHtml = '';
     var backBtnHtml = '';
     if (!entry.isOpwBack) {
-      if (entry.whitePlateFile) {
-        var wpName = entry.whitePlateFile.name;
-        var wpPageLabel = entry.whitePlatePageNum && entry.whitePlatePageNum > 1 ? ' p' + entry.whitePlatePageNum : '';
-        if (wpName.length > 16) wpName = wpName.substring(0, 13) + '\u2026';
-        wpBtnHtml = '<button class="wp-btn has-file" title="White plate: ' + entry.whitePlateFile.name + wpPageLabel + ' (click to change)" onclick="window._addWhitePlate(' + gid + ',' + i + ')">WP' + wpPageLabel + ' \u2713</button>';
-      } else {
-        wpBtnHtml = '<button class="wp-btn" title="Attach white plate file" onclick="window._addWhitePlate(' + gid + ',' + i + ')">+ WP</button>';
-      }
+      // v4.3: white plate (+ WP) buttons removed
       // Check if the next entry is already a back for this face
       var hasBackNext = (i + 1 < group.files.length && group.files[i + 1].isOpwBack);
       if (hasBackNext) {
@@ -2357,88 +2338,6 @@ window._setFileScale = function(gid, idx, val) {
   var g = _findGroup(gid);
   if (g && g.files[idx]) g.files[idx].perScale = val.trim();
 };
-
-// White plate file input (shared, routes to correct group/file)
-var _wpFileInput = document.createElement('input');
-_wpFileInput.type = 'file';
-_wpFileInput.accept = '.tif,.tiff,.jpg,.jpeg,.png,.pdf,.ai';
-_wpFileInput.style.display = 'none';
-document.body.appendChild(_wpFileInput);
-var _wpTargetGid = -1, _wpTargetIdx = -1;
-window._addWhitePlate = function(gid, idx) {
-  _wpTargetGid = gid;
-  _wpTargetIdx = idx;
-  _wpBulkMode = false;
-  _wpFileInput.value = '';
-  _wpFileInput.click();
-};
-
-// Bulk white plate — assign multi-page PDF to all pages of a multi-page source file
-var _wpBulkMode = false;
-var _wpBulkSourceFile = null;
-window._addWhitePlateAll = function(gid, sourceFileName) {
-  _wpTargetGid = gid;
-  _wpTargetIdx = -1;
-  _wpBulkMode = true;
-  _wpBulkSourceFile = sourceFileName;
-  _wpFileInput.value = '';
-  _wpFileInput.click();
-};
-window._removeWhitePlateAll = function(gid, sourceFileName) {
-  var g = _findGroup(gid);
-  if (!g) return;
-  for (var i = 0; i < g.files.length; i++) {
-    if (g.files[i].file.name === sourceFileName) {
-      g.files[i].whitePlateFile = null;
-      g.files[i].whitePlatePageNum = null;
-    }
-  }
-  renderGroupFileList(g, gid);
-};
-
-_wpFileInput.addEventListener('change', function() {
-  if (!_wpFileInput.files.length || _wpTargetGid < 0) return;
-  var g = _findGroup(_wpTargetGid);
-  if (!g) { _wpTargetGid = -1; return; }
-
-  if (_wpBulkMode && _wpBulkSourceFile) {
-    // Bulk mode: assign white plate pages 1-to-1 to all pages of the source file
-    var wpFile = _wpFileInput.files[0];
-    var sourcePages = [];
-    for (var i = 0; i < g.files.length; i++) {
-      if (g.files[i].file.name === _wpBulkSourceFile) sourcePages.push(i);
-    }
-    if (isPdfFile(wpFile.name)) {
-      wpFile.arrayBuffer().then(function(buf) {
-        return pdfjsLib.getDocument({ data: buf }).promise.then(function(pdf) {
-          var wpPageCount = pdf.numPages;
-          pdf.destroy();
-          for (var j = 0; j < sourcePages.length; j++) {
-            var pgNum = Math.min(j + 1, wpPageCount);
-            g.files[sourcePages[j]].whitePlateFile = wpFile;
-            g.files[sourcePages[j]].whitePlatePageNum = pgNum;
-          }
-          renderGroupFileList(g, _wpTargetGid);
-        });
-      }).catch(function(e) { console.error('WP PDF error:', e); });
-    } else {
-      // Single raster — same image for all pages
-      for (var j = 0; j < sourcePages.length; j++) {
-        g.files[sourcePages[j]].whitePlateFile = wpFile;
-        g.files[sourcePages[j]].whitePlatePageNum = 1;
-      }
-      renderGroupFileList(g, _wpTargetGid);
-    }
-    _wpBulkMode = false;
-    _wpBulkSourceFile = null;
-  } else if (_wpTargetIdx >= 0 && g.files[_wpTargetIdx]) {
-    g.files[_wpTargetIdx].whitePlateFile = _wpFileInput.files[0];
-    g.files[_wpTargetIdx].whitePlatePageNum = 1;
-    renderGroupFileList(g, _wpTargetGid);
-  }
-  _wpTargetGid = -1;
-  _wpTargetIdx = -1;
-});
 
 // ── Per-file Back — attach a single back to a specific face file ──
 var _backFileInput = document.createElement('input');
@@ -2684,7 +2583,7 @@ function pm41FcFor(meta, p, n) {
   var opener = window.opener, timer = null, tries = 0;
   function ping() {
     tries++;
-    try { opener.postMessage({ type: 'proofmaker-ready', version: '4.2' }, '*'); } catch (e) {}
+    try { opener.postMessage({ type: 'proofmaker-ready', version: '4.3' }, '*'); } catch (e) {}
     if (tries > 240) clearInterval(timer);   // stop asking after about 2 minutes
   }
   timer = setInterval(ping, 500); ping();
@@ -3676,7 +3575,6 @@ function estimateProofPanelDraw(aspectWoverH, panelCount) {
 
 function proofPanelCountForItem(item) {
   var n = (item && item._proofPanels) ? item._proofPanels : 1;
-  if (item && ((item.whitePlateFile) || (item._pm3 && item._pm3.whiteNames && item._pm3.whiteNames.length))) n += 1;
   return Math.max(1, n);
 }
 
@@ -5444,63 +5342,8 @@ function pm3PrepareSpots(item, rawBytes, spotColors) {
     });
 }
 function pm3PrepareSpotsInner(item, rawBytes, spotColors, scan0) {
-  var p = Promise.resolve(spotColors);
-  // a white plate file is attached: white spots need no question
-  if (item.whitePlateFile && spotColors) {
-    spotColors.forEach(function(sc) {
-      if (sc.needsClassification) {
-        var rawLower = sc.rawName.replace(/[\s_-]/g, '').toLowerCase();
-        if (/^(opw\d*|white|spotwhite|whiteink|opaquewhite)$/.test(rawLower) || SpotSep.isWhiteName(sc.rawName)) {
-          sc.type = 'white'; sc.needsClassification = false;
-          _spotClassificationCache[sc.key] = { type: 'white' };
-        }
-      }
-    });
-  }
-  if (spotColors && spotColors.some(function(sc) { return sc.needsClassification; })) {
-    progressOverlay.classList.remove('active');
-    p = showSpotColorClassification(spotColors).then(function(classified) {
-      cancelDelayedSpin(); progressOverlay.classList.add('active');
-      return classified;
-    });
-  }
-  return p.then(function(classified) {
-    classified = classified || [];
-    var whiteNames = [], notWhite = {};
-    classified.forEach(function(sc) {
-      if (sc.type === 'white') { if (whiteNames.indexOf(sc.rawName) < 0) whiteNames.push(sc.rawName); }
-    });
-    // anything the user set to Spot / Die / Score / Ignore stays out of the white plate
-    (spotColors || []).forEach(function(sc) { if (sc.type !== 'white' || sc._ignore) notWhite[sc.rawName] = true; });
-    whiteNames = whiteNames.filter(function(n) { return !notWhite[n]; });
-    return (scan0 ? Promise.resolve(scan0) : SpotSep.scan(PDFLib, new Uint8Array(rawBytes))).then(function(scan) {
-      // white that hides only inside images / forms
-      scan.forEach(function(pg) { pg.spots.forEach(function(s) {
-        if (s.type === 'White' && !notWhite[s.name] && whiteNames.indexOf(s.name) < 0) whiteNames.push(s.name);
-      }); });
-      if (!whiteNames.length) return { spotColors: classified, whiteNames: [] };
-      var key = whiteNames.slice().sort().join('|');
-      var c = _pm3SepCache.get(item.file);
-      if (!c || c.key !== key) {
-        c = { key: key, promise: Promise.all([
-          SpotSep.separate(PDFLib, new Uint8Array(rawBytes), { mode: 'print', targets: whiteNames }),
-          SpotSep.separate(PDFLib, new Uint8Array(rawBytes), { mode: 'white', targets: whiteNames })
-        ]) };
-        _pm3SepCache.set(item.file, c);
-      }
-      return c.promise.then(function(rs) {
-        console.log('v3 white separation', item.file.name, whiteNames, rs[0].stats, rs[1].stats);
-        return {
-          spotColors: classified, whiteNames: whiteNames,
-          printFile: new File([rs[0].bytes], item.file.name, { type: 'application/pdf', lastModified: item.file.lastModified }),
-          whiteBytes: rs[1].bytes, pagesWithTarget: rs[1].pagesWithTarget
-        };
-      });
-    });
-  }).catch(function(err) {
-    console.error('v3 white separation failed — proof uses the file as-is', err);
-    return { spotColors: spotColors, whiteNames: [], error: err };
-  });
+  // v4.3: white (OPW) separation removed — the file is proofed as-is, white ink included
+  return Promise.resolve({ spotColors: spotColors || [], whiteNames: [] });
 }
 
 // Auto white-plate thumbnail: rendered from the separated plate, cropped exactly like the art
@@ -6133,15 +5976,7 @@ function drawProofPage(doc, frontImg, opts) {
       // White plates get a swatch too — using their tintColor or 50% cyan default
       var isDieSpot = dieKeys.indexOf(sp.key) >= 0 || sp.type === 'die';
       var isScore = sp.type === 'score' || ['score','crease','fold'].indexOf(sp.key) >= 0;
-      var isWhite = sp.type === 'white';
-      if (isWhite) {
-        // White plate swatch — use file's tint color, fall back to 50% cyan
-        var wpSwatchColor = sp.tintColor || '#00BFFF';
-        doc.setFillColor(wpSwatchColor);
-        doc.rect(xCursor, legendY, 0.12, 0.12, 'F');
-        doc.setDrawColor('#999999'); doc.setLineWidth(0.003);
-        doc.rect(xCursor, legendY, 0.12, 0.12);
-      } else if (isDieSpot) {
+      if (isDieSpot) { // v4.3: no white-plate swatch styling
         // Filled square for die/cut line spots
         doc.setFillColor(sp.color);
         doc.rect(xCursor, legendY, 0.12, 0.12, 'F');
@@ -6729,15 +6564,6 @@ window.generateProof = function() {
           spotColors: [],
           rasterInfo: { dpi: rm.dpi, pixW: rm.pixW, pixH: rm.pixH, bleed: rm.bleed }
         };
-        if (item.whitePlateFile) {
-          return loadWhitePlateFile(item.whitePlateFile, item.whitePlatePageNum).then(function(thumb) {
-            if (thumb) {
-              if (!thumb.spotName) thumb.spotName = item.whitePlateFile.name;
-              rasterResult.whitePlateThumb = thumb;
-            }
-            return rasterResult;
-          });
-        }
         return rasterResult;
       });
     }
@@ -6832,15 +6658,6 @@ window.generateProof = function() {
           spotColors: [],
           rasterInfo: { dpi: rm.dpi, pixW: rm.pixW, pixH: rm.pixH, bleed: rm.bleed }
         };
-        if (item.whitePlateFile) {
-          return loadWhitePlateFile(item.whitePlateFile, item.whitePlatePageNum).then(function(thumb) {
-            if (thumb) {
-              if (!thumb.spotName) thumb.spotName = item.whitePlateFile.name;
-              rasterResult.whitePlateThumb = thumb;
-            }
-            return rasterResult;
-          });
-        }
         return Promise.resolve(rasterResult);
       } else {
         // ── Always use GS server for PDFs — proper color management ──
@@ -6879,7 +6696,7 @@ window.generateProof = function() {
                 var proofPanels = proofPanelCountForItem(item);
                 renderDpi = capDpiForProofSheet(renderDpi, widthIn, heightIn, proofPanels, userUnit);
 
-          var pm3RenderFile = (item._pm3 && item._pm3.printFile) || item.file; // v3: white removed
+          var pm3RenderFile = item.file; // v4.3: original file, no white separation
           var pm3Rewritten = !!(item._pm3 && item._pm3.printFile);
           return prepareOversizeRender(pm3RenderFile, userUnit, renderDpi, pm3Rewritten).then(function(oversize) {
           return queueServerRender(oversize.file, oversize.dpi, 95, String(item.pageNum)).catch(function(err) {
@@ -6998,79 +6815,9 @@ window.generateProof = function() {
             });
           });
           }).then(function(result) {
-          var classifyPromise;
-          // If white plate file is already attached (via + WP all pages), auto-classify
-          // white spots without showing the file picker for them
-          if (item.whitePlateFile && result.spotColors) {
-            result.spotColors.forEach(function(sc) {
-              if (sc.needsClassification) {
-                var rawLower = sc.rawName.replace(/[\s_-]/g, '').toLowerCase();
-                if (/^(opw\d*|white|spotwhite|whiteink|opaquewhite)$/.test(rawLower) || SpotSep.isWhiteName(sc.rawName)) {
-                  sc.type = 'white';
-                  sc.needsClassification = false;
-                  _spotClassificationCache[sc.key] = { type: 'white' };
-                }
-              }
-            });
-          }
-          if (result.spotColors && result.spotColors.some(function(sc) { return sc.needsClassification; })) {
-            progressOverlay.classList.remove('active');
-            classifyPromise = showSpotColorClassification(result.spotColors).then(function(classified) {
-              cancelDelayedSpin(); progressOverlay.classList.add('active');
-              result.spotColors = classified;
-            });
-          } else {
-            classifyPromise = Promise.resolve();
-          }
-
-          return classifyPromise.then(function() {
-            if (item.whitePlateFile) {
-              return loadWhitePlateFile(item.whitePlateFile, item.whitePlatePageNum).then(function(thumb) {
-                if (thumb) {
-                  // Prefer spot name from the PDF's Separation CS, then from CMYK file's white spot, then filename
-                  if (!thumb.spotName) thumb.spotName = item.whitePlateFile.name;
-                  if (result.spotColors) {
-                    result.spotColors.forEach(function(sc) {
-                      if (sc.type === 'white') thumb.spotName = sc.rawName;
-                    });
-                  }
-                  result.whitePlateThumb = thumb;
-                }
-                delete result._rawBytes;
-                return result;
-              });
-            }
-
-            var whiteSpotKey = null;
-            if (result.spotColors) {
-              result.spotColors.forEach(function(sc) {
-                if (sc.type === 'white') whiteSpotKey = sc.key;
-              });
-            }
-            var cached = whiteSpotKey ? _spotClassificationCache[whiteSpotKey] : null;
-            var hasUserWpFile = cached && cached.wpFiles && cached.wpFileIndex < cached.wpFiles.length;
-
-            if (hasUserWpFile) {
-              var wpFile = cached.wpFiles[cached.wpFileIndex];
-              cached.wpFileIndex++;
-              return loadWhitePlateFile(wpFile).then(function(thumb) {
-                if (thumb) {
-                  thumb.spotName = whiteSpotKey || 'Spot White';
-                  result.spotColors.forEach(function(sc) {
-                    if (sc.type === 'white') thumb.spotName = sc.rawName;
-                  });
-                  result.whitePlateThumb = thumb;
-                }
-                delete result._rawBytes;
-                return result;
-              });
-            }
-
-            return pm3AutoWhiteThumb(item, result).then(function() { // v3
-              delete result._rawBytes;
-              return result;
-            });
-          });
+          // v4.3: no white plate panel
+          delete result._rawBytes;
+          return result;
           });
         } // end server rendering
       }
